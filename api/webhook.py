@@ -1089,7 +1089,7 @@ async def _handle_sku_batch(
                 prod["title"] if variant_label.lower() == "default title"
                 else f"{prod['title']} — {variant_label}"
             )
-            session["items"].append({
+            _add_to_cart(session, {
                 "variant_id": variant["id"],
                 "title": display_title,
                 "price": variant["price"],
@@ -1213,7 +1213,7 @@ async def _parse_and_add_custom_item(phone: str, session: dict, text: str) -> bo
         await send_text(phone, f'"{parts[1].strip()}" no es un precio válido. Intenta de nuevo:')
         return False
 
-    session["items"].append({
+    _add_to_cart(session, {
         "title": item_name,
         "price": price,
         "quantity": 1,
@@ -1329,7 +1329,7 @@ async def handle_select_product(
         else:
             # Single variant — add directly
             variant = variants[0] if variants else {"id": product["variantId"], "price": product["price"]}
-            session["items"].append({
+            _add_to_cart(session, {
                 "variant_id": variant["id"],
                 "title": product["title"],
                 "price": variant["price"],
@@ -1405,7 +1405,7 @@ async def handle_select_variant(phone: str, session: dict, catalog: dict, reply_
         else f"{product['title']} — {variant_label}"
     )
 
-    session["items"].append({
+    _add_to_cart(session, {
         "variant_id": full_variant_gid,
         "title": display_title,
         "price": variant["price"],
@@ -1416,6 +1416,31 @@ async def handle_select_variant(phone: str, session: dict, catalog: dict, reply_
     session["step"] = "ITEM_ACTION"
     await save_session(phone, session)
     await show_item_action(phone, session)
+
+
+# ---------------------------------------------------------------------------
+# Cart helpers
+# ---------------------------------------------------------------------------
+
+def _add_to_cart(session: dict, item: dict) -> None:
+    """
+    Add an item to the cart.
+    If the same variant (or same custom-item title) already exists, increment
+    its quantity instead of creating a duplicate line.
+    """
+    if item.get("is_custom"):
+        for existing in session["items"]:
+            if existing.get("is_custom") and existing["title"].lower() == item["title"].lower():
+                existing["quantity"] += item.get("quantity", 1)
+                return
+    else:
+        variant_id = item.get("variant_id")
+        if variant_id:
+            for existing in session["items"]:
+                if existing.get("variant_id") == variant_id:
+                    existing["quantity"] += item.get("quantity", 1)
+                    return
+    session["items"].append(item)
 
 
 # ---------------------------------------------------------------------------
