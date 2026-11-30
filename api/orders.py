@@ -291,8 +291,14 @@ def _shopify_node_to_order(node: dict, existing_board: dict | None = None) -> Or
     for edge in (node.get("lineItems") or {}).get("edges", []):
         li = edge["node"]
         variant = li.get("variant") or {}
-        # Prefer the line-item level image, fall back to variant image
-        img = li.get("image") or variant.get("image") or {}
+        # Prefer the VARIANT's own picture, then the line item's image, then the
+        # product's featured ("general") image as a last resort.
+        img = (
+            variant.get("image")
+            or li.get("image")
+            or (variant.get("product") or {}).get("featuredImage")
+            or {}
+        )
         line_items.append(
             LineItem(
                 id=li["id"],
@@ -433,7 +439,7 @@ query FetchOrders($query: String!, $cursor: String) {
               quantity
               originalUnitPriceSet { shopMoney { amount } }
               image { url }
-              variant { sku image { url } }
+              variant { sku image { url } product { featuredImage { url } } }
             }
           }
         }
@@ -664,6 +670,39 @@ async def patch_order(
     return order
 
 
+_LINE_IMAGES_QUERY = """
+query LineImages($id: ID!) {
+  order(id: $id) {
+    lineItems(first: 50) {
+      edges {
+        node {
+          id
+          image { url }
+          variant { image { url } product { featuredImage { url } } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+async def _enrich_line_images(node: dict) -> None:
+    """REST webhooks carry no images: look up variant images and merge them into the node."""
+    try:
+        resp = await _gql(_LINE_IMAGES_QUERY, {"id": node["id"]})
+        edges = (((resp.get("data") or {}).get("order") or {}).get("lineItems") or {}).get("edges") or []
+        by_id = {e["node"]["id"]: e["node"] for e in edges}
+        for edge in node["lineItems"]["edges"]:
+            li = edge["node"]
+            found = by_id.get(li["id"])
+            if found:
+                li["image"] = found.get("image") or {}
+                li["variant"] = {**(li.get("variant") or {}), **(found.get("variant") or {})}
+    except Exception as exc:  # never fail the webhook over a picture
+        log.warning("line image lookup failed for %s: %s", node.get("id"), exc)
+
+
 @router.post("/webhooks/shopify/orders", status_code=200)
 async def shopify_order_webhook(request: Request) -> Response:
     """
@@ -692,6 +731,7 @@ async def shopify_order_webhook(request: Request) -> Response:
 
     # -- Map REST webhook payload → GQL-shaped node -----------------------
     node = _rest_webhook_to_gql_node(payload)
+    await _enrich_line_images(node)
     gid = node["id"]
 
     existing = await _load_order(gid)
