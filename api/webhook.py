@@ -1348,29 +1348,52 @@ async def handle_select_product(
 # Step 3a-variant — SELECT_VARIANT
 # ---------------------------------------------------------------------------
 
+def _variant_compact_label(product_title: str, variant_title: str) -> str:
+    """
+    Strip the product-name prefix from a variant title when the shop has stored
+    the product name inside the option value (e.g. "Jingle Bell Joy (Solo Arreglo) / Roja").
+
+    Result: "(Solo Arreglo) / Roja"  — avoids repeating the product name that is
+    already shown in the message body above the list / buttons.
+    If the variant title does NOT start with the product name, it is returned as-is.
+    """
+    if variant_title.lower().startswith(product_title.lower()):
+        stripped = variant_title[len(product_title):].strip()
+        return stripped if stripped else variant_title
+    return variant_title
+
+
 async def show_variant_selection(phone: str, product: dict) -> None:
     """Show variant options for a multi-variant product."""
     variants = product.get("variants", [])
     title = product["title"]
 
     if len(variants) <= 3:
+        # List all variants with full names + prices in the body so nothing is truncated,
+        # then use simple numbered buttons — the 20-char button limit stops mattering.
+        variant_lines = "\n".join(
+            f"{i + 1}. {_variant_compact_label(title, v['title'])} — ${float(v['price']):,.0f}"
+            for i, v in enumerate(variants[:3])
+        )
         await send_buttons(
             phone,
-            body=f"*{title}*\n\nSelecciona una variante:",
+            body=f"*{title}*\n\n{variant_lines}\n\nSelecciona una variante:",
             buttons=[
                 {
                     "id": f"VAR_{v['id'].split('/')[-1]}",
-                    "title": f"{v['title'][:16]} ${v['price']}"[:20],
+                    "title": f"Opción {i + 1}",
                 }
-                for v in variants[:3]
+                for i, v in enumerate(variants[:3])
             ],
         )
     else:
         rows = [
             {
                 "id": f"VAR_{v['id'].split('/')[-1]}",
-                "title": v["title"][:24],
-                "description": f"${v['price']}",
+                # Title: compact label (no product-name prefix) fits the 24-char limit better
+                "title": _variant_compact_label(title, v["title"])[:24],
+                # Description: full original variant title + price — 72 chars fits both comfortably
+                "description": f"{v['title']} — ${v['price']}"[:72],
             }
             for v in variants[:10]
         ]
@@ -1403,9 +1426,10 @@ async def handle_select_variant(phone: str, session: dict, catalog: dict, reply_
         return
 
     variant_label = variant["title"]
+    compact_label = _variant_compact_label(product["title"], variant_label)
     display_title = (
         product["title"] if variant_label.lower() == "default title"
-        else f"{product['title']} — {variant_label}"
+        else f"{product['title']} — {compact_label}"
     )
 
     _add_to_cart(session, {

@@ -8,7 +8,7 @@ Only the FastAPI app instance (defined in webhook.py) is shared.
 Endpoints
 ---------
   GET  /orders                     List recent orders (reads Redis only, never Shopify)
-  PATCH /orders/{id}               Partial update; writes delivery fields back to Shopify
+  PATCH /orders/{id}               Partial update; saved locally only (never written to Shopify)
   POST /webhooks/shopify/orders    Shopify webhook (orders/create, updated, cancelled)
   POST /orders/backfill            On-demand / startup Shopify → Redis sync
 
@@ -17,8 +17,6 @@ New environment variables (also listed in .env.example):
   ORDERS_API_KEY           Optional X-API-Key header secret (auth disabled if unset)
   ORDERS_CORS_ORIGINS      Comma-separated allowed CORS origins (added in webhook.py)
   ORDERS_WINDOW_DAYS       Days of history to fetch/serve (default 30)
-  SHOPIFY_DEFAULT_COUNTRY  2-letter country code used when writing shippingAddress back
-                           to Shopify (default MX — change to CO for Colombia, etc.)
 """
 from __future__ import annotations
 
@@ -48,7 +46,6 @@ SHOPIFY_CLIENT_ID: str = os.getenv("SHOPIFY_CLIENT_ID", "")
 SHOPIFY_CLIENT_SECRET: str = os.getenv("SHOPIFY_CLIENT_SECRET", "")
 SHOPIFY_STATIC_TOKEN: str = os.getenv("SHOPIFY_ADMIN_TOKEN", "")
 SHOPIFY_WEBHOOK_SECRET: str = os.getenv("SHOPIFY_WEBHOOK_SECRET", "")
-SHOPIFY_DEFAULT_COUNTRY: str = os.getenv("SHOPIFY_DEFAULT_COUNTRY", "MX")
 
 ORDERS_API_KEY: str = os.getenv("ORDERS_API_KEY", "")
 ORDERS_WINDOW_DAYS: int = int(os.getenv("ORDERS_WINDOW_DAYS", "30"))
@@ -221,6 +218,7 @@ class OrderPatch(BaseModel):
     shipping_address: Optional[ShippingAddress] = None
     note_attributes: Optional[list[NoteAttribute]] = None
     note: Optional[str] = None
+    tags: Optional[list[str]] = None   # full replacement (e.g. 'Ruta: 2', 'Entrega: 2026-11-30')
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +485,7 @@ async def _backfill_orders(force: bool = False) -> int:
                 node,
                 existing_board=existing.board.model_dump() if existing else None,
             )
+            order = _apply_overrides(order, await _load_overrides(order.id))
             await _save_order(order)
             upserted += 1
 
@@ -501,64 +500,47 @@ async def _backfill_orders(force: bool = False) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Shopify orderUpdate mutation  (writes delivery fields back to Shopify)
+# Local overrides  (edits made in the board web app)
 # ---------------------------------------------------------------------------
+# The board NEVER writes to Shopify. Edits made in the web app (address, note,
+# delivery attributes, route / delivery tags) are stored here and re-applied on
+# top of Shopify data every time an order is synced (webhook or backfill), so a
+# later Shopify update can't wipe them.
 
-_ORDER_UPDATE_MUTATION = """
-mutation orderUpdate($input: OrderInput!) {
-  orderUpdate(input: $input) {
-    order { id name }
-    userErrors { field message }
-  }
-}
-"""
+_OVERRIDE_PREFIX = "board:override:"      # + GID -> JSON
+_APP_TAG_PREFIXES = ("ruta:", "entrega:")  # tags the web app manages
 
 
-async def _push_to_shopify(
-    gid: str,
-    shipping_address: ShippingAddress | None,
-    note_attributes: list[NoteAttribute] | None,
-    note: str | None,
-) -> None:
-    """
-    Write delivery fields back to Shopify via orderUpdate.
-    board state is intentionally NOT written to Shopify.
-    Raises ValueError if Shopify returns userErrors.
-    """
-    inp: dict[str, Any] = {"id": gid}
+def _is_app_tag(tag: str) -> bool:
+    return tag.strip().lower().startswith(_APP_TAG_PREFIXES)
 
-    if shipping_address is not None:
-        name_parts = (shipping_address.name or "").split(" ", 1)
-        inp["shippingAddress"] = {
-            "firstName": name_parts[0],
-            "lastName": name_parts[1] if len(name_parts) > 1 else "",
-            "address1": shipping_address.address1,
-            "address2": shipping_address.address2 or "",
-            "city": shipping_address.city,
-            "province": shipping_address.province,
-            "phone": shipping_address.phone,
-            "country": SHOPIFY_DEFAULT_COUNTRY,
-        }
 
-    if note_attributes is not None:
-        inp["customAttributes"] = [
-            {"key": na.name, "value": na.value} for na in note_attributes
-        ]
+async def _load_overrides(gid: str) -> dict:
+    raw = await _get_redis().get(f"{_OVERRIDE_PREFIX}{gid}")
+    if not raw:
+        return {}
+    return json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw)
 
-    if note is not None:
-        inp["note"] = note
 
-    if len(inp) == 1:   # only "id" — nothing to push
-        return
+async def _save_overrides(gid: str, ov: dict) -> None:
+    await _get_redis().set(f"{_OVERRIDE_PREFIX}{gid}", json.dumps(ov))
 
-    result = await _gql(_ORDER_UPDATE_MUTATION, {"input": inp})
-    errors = (
-        (result.get("data") or {})
-        .get("orderUpdate", {})
-        .get("userErrors") or []
-    )
-    if errors:
-        raise ValueError(f"Shopify orderUpdate errors: {errors}")
+
+def _apply_overrides(order: Order, ov: dict) -> Order:
+    """Layer web-app edits on top of a freshly synced Shopify order."""
+    if not ov:
+        return order
+    if ov.get("shipping_address") is not None:
+        order.shipping_address = ShippingAddress(**ov["shipping_address"])
+    if "note" in ov:
+        order.note = ov["note"]
+    if ov.get("note_attributes"):
+        attrs = {a.name: a.value for a in order.note_attributes}
+        attrs.update(ov["note_attributes"])
+        order.note_attributes = [NoteAttribute(name=k, value=v) for k, v in attrs.items()]
+    if ov.get("app_tags") is not None:
+        order.tags = [t for t in order.tags if not _is_app_tag(t)] + list(ov["app_tags"])
+    return order
 
 
 # ---------------------------------------------------------------------------
@@ -600,9 +582,9 @@ async def patch_order(
     Partially update an order.
 
     board          → shallow merge; status change appends a history entry.
-    shipping_address / note_attributes / note → wholesale replacement, also
-                   written back to Shopify via orderUpdate so Shopify stays
-                   the source of truth for delivery details.
+    shipping_address / note_attributes / note / tags → saved as local overrides
+                   in Redis and re-applied on every Shopify sync. NOTHING is
+                   written to Shopify from this endpoint.
     board.updated_at is always set to now.
     """
     _require_api_key(x_api_key)
@@ -645,31 +627,30 @@ async def patch_order(
             history=list(order.board.history),
         )
 
-    # -- Wholesale replacement of delivery fields -------------------------
+    # -- Delivery fields: saved locally only (never sent to Shopify) -------
+    ov = await _load_overrides(order_id)
+    changed = False
     if patch.shipping_address is not None:
         order.shipping_address = patch.shipping_address
-    if patch.note_attributes is not None:
-        order.note_attributes = patch.note_attributes
+        ov["shipping_address"] = patch.shipping_address.model_dump()
+        changed = True
     if patch.note is not None:
         order.note = patch.note
-
-    # -- Write delivery fields back to Shopify ----------------------------
-    if any(
-        f is not None
-        for f in (patch.shipping_address, patch.note_attributes, patch.note)
-    ):
-        try:
-            await _push_to_shopify(
-                order_id,
-                patch.shipping_address,
-                patch.note_attributes,
-                patch.note,
-            )
-        except Exception as exc:
-            # Log but don't fail: board state is saved regardless.
-            # The delivery edit can be retried; we don't want the board to
-            # appear broken just because Shopify was momentarily slow.
-            log.error("Shopify orderUpdate failed for %s: %s", order_id, exc)
+        ov["note"] = patch.note
+        changed = True
+    if patch.note_attributes is not None:
+        before = {a.name: a.value for a in order.note_attributes}
+        diff = {a.name: a.value for a in patch.note_attributes if before.get(a.name) != a.value}
+        order.note_attributes = patch.note_attributes
+        if diff:
+            ov["note_attributes"] = {**ov.get("note_attributes", {}), **diff}
+            changed = True
+    if patch.tags is not None:
+        order.tags = patch.tags
+        ov["app_tags"] = [t for t in patch.tags if _is_app_tag(t)]
+        changed = True
+    if changed:
+        await _save_overrides(order_id, ov)
 
     await _save_order(order)
     return order
@@ -709,6 +690,7 @@ async def shopify_order_webhook(request: Request) -> Response:
     existing_board: dict | None = existing.board.model_dump() if existing else None
 
     order = _shopify_node_to_order(node, existing_board=existing_board)
+    order = _apply_overrides(order, await _load_overrides(order.id))
 
     # -- Force cancelado on cancellation ----------------------------------
     if topic == "orders/cancelled" and order.board.status != "cancelado":
