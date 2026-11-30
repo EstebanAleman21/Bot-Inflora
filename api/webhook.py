@@ -544,11 +544,42 @@ mutation CustomerCreate($input: CustomerInput!) {
 
 
 
-async def find_or_create_customer(email: str, full_name: str) -> str | None:
+def _normalize_mx_phone(raw: str) -> str | None:
+    """
+    Normalize a Mexican phone number to E.164 format (+52XXXXXXXXXX).
+
+    Handles the most common input forms:
+      10 digits  (bare local number)        → +52XXXXXXXXXX
+      12 digits  starting with "52"         → +52XXXXXXXXXX  (add + prefix)
+      13 digits  starting with "521"        → +52XXXXXXXXXX  (strip old cellular "1")
+      11 digits  starting with "1"          → +52XXXXXXXXXX  (strip US-style prefix)
+
+    Returns None if the number cannot be confidently normalized to a 10-digit
+    Mexican local number.
+    """
+    digits = re.sub(r"\D", "", raw)
+
+    if len(digits) == 10:
+        return f"+52{digits}"
+    if len(digits) == 12 and digits.startswith("52"):
+        return f"+{digits}"
+    if len(digits) == 13 and digits.startswith("521"):
+        return f"+52{digits[3:]}"
+    if len(digits) == 11 and digits.startswith("1"):
+        return f"+52{digits[1:]}"
+    return None
+
+
+async def find_or_create_customer(
+    email: str,
+    full_name: str,
+    raw_phone: str = "",
+) -> str | None:
     """
     Look up a Shopify customer by email.
-    - Found: update their name to match the template, return their GID.
-    - Not found: create them and return the new GID.
+    - Found: return their existing GID.
+    - Not found: create them with marketing opt-in for email (always) and SMS
+      (when a valid Mexican phone number is provided), then return the new GID.
     Returns None if email is blank or on any error (order continues without customerId).
     """
     if not email:
@@ -566,10 +597,25 @@ async def find_or_create_customer(email: str, full_name: str) -> str | None:
         if edges:
             return edges[0]["node"]["id"]
 
-        # Not found — create
-        customer_input: dict[str, Any] = {"email": email, "firstName": first_name}
+        # Not found — create with marketing opt-in
+        customer_input: dict[str, Any] = {
+            "email": email,
+            "firstName": first_name,
+            "emailMarketingConsent": {
+                "marketingState": "SUBSCRIBED",
+                "marketingOptInLevel": "SINGLE_OPT_IN",
+            },
+        }
         if last_name:
             customer_input["lastName"] = last_name
+
+        phone_e164 = _normalize_mx_phone(raw_phone) if raw_phone else None
+        if phone_e164:
+            customer_input["phone"] = phone_e164
+            customer_input["smsMarketingConsent"] = {
+                "marketingState": "SUBSCRIBED",
+                "marketingOptInLevel": "SINGLE_OPT_IN",
+            }
 
         result = await _shopify_gql(_CUSTOMER_CREATE, {"input": customer_input})
         payload = result["data"]["customerCreate"]
@@ -752,7 +798,8 @@ async def create_draft_order(session: dict) -> dict:
     # ── Resolve Shopify customer (find or create by email) ────────────────
     customer_email = session.get("customer_email", "").strip()
     customer_name  = session.get("customer_name", "").strip()
-    customer_id    = await find_or_create_customer(customer_email, customer_name)
+    customer_phone_raw = session.get("customer_phone", "").strip()
+    customer_id    = await find_or_create_customer(customer_email, customer_name, customer_phone_raw)
 
     # ── Assemble draft input ──────────────────────────────────────────────
     delivery_date = session.get("delivery_date", "")
@@ -1384,6 +1431,7 @@ _ORDER_TEMPLATE = (
 
 _REQUIRED_TEMPLATE_FIELDS = {
     "delivery_date":    "Fecha de entrega",
+    "customer_phone":   "Teléfono del cliente",
     "recipient_name":   "Nombre de la persona que recibe",
     "recipient_phone":  "Teléfono de la persona que recibe",
     "recipient_address":"Dirección de envío",
