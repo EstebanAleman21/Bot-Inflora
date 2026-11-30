@@ -20,6 +20,7 @@ New environment variables (also listed in .env.example):
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -419,6 +420,7 @@ query FetchOrders($query: String!, $cursor: String) {
         id
         name
         createdAt
+        cancelledAt
         note
         tags
         displayFinancialStatus
@@ -450,13 +452,53 @@ query FetchOrders($query: String!, $cursor: String) {
 """
 
 
+async def _upsert_node(node: dict) -> None:
+    """Map a Shopify GQL order node, keep board state + local overrides, mark cancelled, save."""
+    existing = await _load_order(node["id"])
+    order = _shopify_node_to_order(
+        node,
+        existing_board=existing.board.model_dump() if existing else None,
+    )
+    order = _apply_overrides(order, await _load_overrides(order.id))
+
+    # Shopify says it is cancelled but the board doesn't know yet (missed webhook).
+    if node.get("cancelledAt") and order.board.status != "cancelado":
+        now = datetime.now(timezone.utc).isoformat()
+        order.board = BoardState(
+            status="cancelado",
+            dismissed=order.board.dismissed,
+            internal_notes=order.board.internal_notes,
+            updated_at=now,
+            history=list(order.board.history) + [HistoryEntry(status="cancelado", at=now)],
+            line_pos=order.board.line_pos,
+        )
+    await _save_order(order)
+
+
+async def _fetch_and_upsert(shopify_query: str, max_pages: int = 20) -> int:
+    """Page through Shopify orders matching `shopify_query` and upsert them. Returns the count."""
+    cursor: str | None = None
+    upserted = 0
+    for _ in range(max_pages):
+        variables: dict[str, Any] = {"query": shopify_query}
+        if cursor:
+            variables["cursor"] = cursor
+        resp = await _gql(_ORDERS_GQL_QUERY, variables)
+        orders_data = (resp.get("data") or {}).get("orders") or {}
+        for edge in orders_data.get("edges") or []:
+            await _upsert_node(edge["node"])
+            upserted += 1
+        page_info = orders_data.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        cursor = page_info.get("endCursor")
+    return upserted
+
+
 async def _backfill_orders(force: bool = False) -> int:
     """
-    Fetch recent orders from Shopify Admin GQL API and upsert them into Redis.
-
-    Protected by a Redis lock (TTL 30 min) to avoid hammering Shopify on every
-    Vercel cold start. Pass force=True to bypass the lock (POST /orders/backfill).
-    Returns the number of orders upserted.
+    Full sync of the whole window (default 30 days). Manual: POST /orders/backfill.
+    Protected by a 30 min Redis lock unless force=True. Returns the number of orders upserted.
     """
     redis = _get_redis()
 
@@ -466,45 +508,55 @@ async def _backfill_orders(force: bool = False) -> int:
             log.info("orders backfill skipped — lock active")
             return 0
 
-    cutoff = (
-        datetime.now(timezone.utc) - timedelta(days=ORDERS_WINDOW_DAYS)
-    ).strftime("%Y-%m-%d")
-    shopify_query = f"created_at:>={cutoff}"
-
-    cursor: str | None = None
-    upserted = 0
-
-    while True:
-        variables: dict[str, Any] = {"query": shopify_query}
-        if cursor:
-            variables["cursor"] = cursor
-
-        try:
-            resp = await _gql(_ORDERS_GQL_QUERY, variables)
-        except Exception as exc:
-            log.error("orders backfill Shopify error: %s", exc)
-            break
-
-        orders_data = (resp.get("data") or {}).get("orders") or {}
-        for edge in orders_data.get("edges") or []:
-            node = edge["node"]
-            existing = await _load_order(node["id"])
-            order = _shopify_node_to_order(
-                node,
-                existing_board=existing.board.model_dump() if existing else None,
-            )
-            order = _apply_overrides(order, await _load_overrides(order.id))
-            await _save_order(order)
-            upserted += 1
-
-        page_info = orders_data.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
-            break
-        cursor = page_info.get("endCursor")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ORDERS_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    try:
+        upserted = await _fetch_and_upsert(f"created_at:>={cutoff}")
+    except Exception as exc:
+        log.error("orders backfill Shopify error: %s", exc)
+        return 0
 
     await redis.set(_BACKFILL_LOCK, "1", ex=_BACKFILL_LOCK_TTL)
+    await redis.set(_SYNC_AT, datetime.now(timezone.utc).isoformat())
     log.info("orders backfill complete — %d orders upserted", upserted)
     return upserted
+
+
+_SYNC_LOCK = "board:sync:lock"   # at most one incremental sync per interval
+_SYNC_AT = "board:sync:at"       # ISO time of the last successful sync
+_SYNC_INTERVAL = 300             # 5 minutes
+_SYNC_BUDGET = 8.0               # seconds; stay under the serverless time limit
+
+
+async def _sync_recent(force: bool = False) -> int:
+    """
+    Incremental sync: only orders changed since the last successful sync (10 min overlap).
+    Runs at most once per _SYNC_INTERVAL unless force=True. Never raises.
+    """
+    redis = _get_redis()
+    try:
+        if force:
+            await redis.set(_SYNC_LOCK, "1", ex=_SYNC_INTERVAL)
+        elif not await redis.set(_SYNC_LOCK, "1", ex=_SYNC_INTERVAL, nx=True):
+            return 0   # someone synced in the last 5 minutes
+
+        started = datetime.now(timezone.utc)
+        last = await redis.get(_SYNC_AT)
+        if last:
+            since = datetime.fromisoformat(str(last)) - timedelta(minutes=10)
+        else:
+            since = started - timedelta(days=2)    # first ever run: keep it small
+        since = max(since, started - timedelta(days=ORDERS_WINDOW_DAYS))
+
+        n = await asyncio.wait_for(
+            _fetch_and_upsert("updated_at:>=" + since.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            timeout=_SYNC_BUDGET,
+        )
+        await redis.set(_SYNC_AT, started.isoformat())
+        log.info("orders sync — %d orders upserted", n)
+        return n
+    except Exception as exc:   # includes timeouts; the next sync repeats from the same point
+        log.error("orders sync failed: %s", exc)
+        return 0
 
 
 # ---------------------------------------------------------------------------
@@ -570,13 +622,18 @@ router = APIRouter(tags=["orders-board"])
 
 @router.get("/orders", response_model=list[Order])
 async def list_orders(
+    sync: bool = False,
     x_api_key: str | None = Header(default=None),
 ) -> list[Order]:
     """
     Return all orders within the configured window (default 30 days), newest first.
-    Reads from Redis only — never calls Shopify inline. Safe to poll every 20 s.
+
+    Served from Redis. Before answering, an incremental Shopify sync runs at most once
+    every 5 minutes (so opening or polling the board catches orders a webhook missed).
+    ?sync=true (the Refresh button) forces the sync right now.
     """
     _require_api_key(x_api_key)
+    await _sync_recent(force=sync)
     return await _list_orders()
 
 
