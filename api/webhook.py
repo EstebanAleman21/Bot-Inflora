@@ -1167,16 +1167,18 @@ async def handle_search_query(
                 await show_product_page(phone, session, catalog)
                 return
 
+    # Accent-insensitive search: normalize both keyword and title before comparing
+    keyword_norm = keyword.translate(_ACCENT_MAP)
     matches = [
         pid
         for pid, prod in catalog["products"].items()
-        if keyword in prod["title"].lower()
+        if keyword_norm in prod["title"].lower().translate(_ACCENT_MAP)
     ]
 
     if not matches:
         await send_text(
             phone,
-            f'No products found for "{text}". Try a different keyword:',
+            f'No se encontraron productos para "{text}". Intenta con otra palabra:',
         )
         return  # Stay in SEARCH_QUERY step
 
