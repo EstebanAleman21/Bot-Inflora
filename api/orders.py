@@ -66,7 +66,7 @@ _ORDER_PREFIX = "board:order:"      # + GID  →  full Order JSON
 _BACKFILL_LOCK = "board:backfill:lock"
 _BACKFILL_LOCK_TTL = 1800           # 30 min
 _LIST_CACHE = "board:orders:list"   # serialised list; invalidated on any write
-_LIST_CACHE_TTL = 30                # seconds — polling the board costs 1 GET
+_LIST_CACHE_TTL = 120               # seconds — no frontend polling, 2 min is plenty
 
 # ---------------------------------------------------------------------------
 # Redis singleton  (fully independent from webhook.py's _redis)
@@ -571,7 +571,7 @@ async def _backfill_orders(force: bool = False) -> int:
 
 _SYNC_LOCK = "board:sync:lock"   # at most one incremental sync per interval
 _SYNC_AT = "board:sync:at"       # ISO time of the last successful sync
-_SYNC_INTERVAL = 300             # 5 minutes
+_SYNC_INTERVAL = 600             # 10 minutes — Shopify webhooks cover real-time; this is just a safety net
 _SYNC_BUDGET = 8.0               # seconds; stay under the serverless time limit
 
 
