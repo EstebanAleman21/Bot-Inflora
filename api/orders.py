@@ -62,6 +62,8 @@ _ORDERS_ZSET = "board:orders"       # sorted set: score = created_at unix ts, me
 _ORDER_PREFIX = "board:order:"      # + GID  →  full Order JSON
 _BACKFILL_LOCK = "board:backfill:lock"
 _BACKFILL_LOCK_TTL = 1800           # 30 min
+_LIST_CACHE = "board:orders:list"   # serialised list; invalidated on any write
+_LIST_CACHE_TTL = 30                # seconds — polling the board costs 1 GET
 
 # ---------------------------------------------------------------------------
 # Redis singleton  (fully independent from webhook.py's _redis)
@@ -374,6 +376,7 @@ async def _save_order(order: Order) -> None:
     redis = _get_redis()
     await redis.set(_order_key(order.id), json.dumps(order.model_dump()))
     await redis.zadd(_ORDERS_ZSET, {order.id: _to_ts(order.created_at)})
+    await redis.delete(_LIST_CACHE)  # invalidate list cache
 
 
 async def _load_order(gid: str) -> Order | None:
@@ -386,18 +389,32 @@ async def _load_order(gid: str) -> Order | None:
 
 async def _list_orders(window_days: int = ORDERS_WINDOW_DAYS) -> list[Order]:
     redis = _get_redis()
+
+    # Cache hit: 1 GET instead of N+1
+    cached = await redis.get(_LIST_CACHE)
+    if cached:
+        raw_list = json.loads(cached) if isinstance(cached, (str, bytes)) else cached
+        return [Order(**o) for o in raw_list]
+
     min_ts = (datetime.now(timezone.utc) - timedelta(days=window_days)).timestamp()
     gids = await redis.zrangebyscore(_ORDERS_ZSET, min_ts, "+inf")
     if not gids:
         return []
 
+    # Batch fetch: 1 MGET instead of N individual GETs
+    keys = [_order_key(str(gid)) for gid in gids]
+    raws = await redis.mget(*keys)
+
     orders: list[Order] = []
-    for gid in gids:
-        order = await _load_order(str(gid))
-        if order:
-            orders.append(order)
+    for raw in raws:
+        if not raw:
+            continue
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        orders.append(Order(**data))
 
     orders.sort(key=lambda o: o.created_at, reverse=True)
+
+    await redis.set(_LIST_CACHE, json.dumps([o.model_dump() for o in orders]), ex=_LIST_CACHE_TTL)
     return orders
 
 
