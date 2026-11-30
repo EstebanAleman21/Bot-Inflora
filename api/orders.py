@@ -157,6 +157,7 @@ class BoardState(BaseModel):
     internal_notes: str
     updated_at: str
     history: list[HistoryEntry]
+    line_pos: Optional[float] = None   # position in the "Fila" (next-up line); None = not in line, lower = sooner
 
 
 class Customer(BaseModel):
@@ -211,6 +212,7 @@ class BoardPatch(BaseModel):
     status: Optional[BoardStatus] = None
     dismissed: Optional[bool] = None
     internal_notes: Optional[str] = None
+    line_pos: Optional[float] = None   # send a negative number to take the order out of the line
 
 
 class OrderPatch(BaseModel):
@@ -616,6 +618,11 @@ async def patch_order(
             ),
             updated_at=now,
             history=new_history,
+            line_pos=(
+                (None if bp.line_pos < 0 else bp.line_pos)
+                if bp.line_pos is not None
+                else order.board.line_pos
+            ),
         )
     else:
         # spec: always set updated_at
@@ -625,6 +632,7 @@ async def patch_order(
             internal_notes=order.board.internal_notes,
             updated_at=now,
             history=list(order.board.history),
+            line_pos=order.board.line_pos,
         )
 
     # -- Delivery fields: saved locally only (never sent to Shopify) -------
@@ -704,6 +712,7 @@ async def shopify_order_webhook(request: Request) -> Response:
             internal_notes=order.board.internal_notes,
             updated_at=now,
             history=new_history,
+            line_pos=order.board.line_pos,
         )
 
     await _save_order(order)
