@@ -50,6 +50,9 @@ SHOPIFY_WEBHOOK_SECRET: str = os.getenv("SHOPIFY_WEBHOOK_SECRET", "")
 
 ORDERS_API_KEY: str = os.getenv("ORDERS_API_KEY", "")
 ORDERS_WINDOW_DAYS: int = int(os.getenv("ORDERS_WINDOW_DAYS", "30"))
+# How far back to look in Shopify when backfilling — intentionally wider than the
+# display window so orders created weeks ago but scheduled for today are found.
+ORDERS_BACKFILL_DAYS: int = int(os.getenv("ORDERS_BACKFILL_DAYS", "30"))
 
 SHOPIFY_GQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{SHOPIFY_VERSION}/graphql.json"
 
@@ -374,10 +377,36 @@ def _to_ts(iso: str) -> float:
         return 0.0
 
 
+def _delivery_ts(order: Order) -> float:
+    """
+    Return the delivery date as a Unix timestamp so the ZSET is indexed by when
+    the order needs to be fulfilled, not when it was placed.
+
+    Priority:
+      1. note_attributes key 'DATE'  (set by the WhatsApp bot, format YYYY-MM-DD)
+      2. tag starting with 'Entrega:'  (set by the board web app)
+      3. created_at as a fallback
+    """
+    for attr in order.note_attributes:
+        if attr.name == "DATE" and attr.value:
+            try:
+                return datetime.strptime(attr.value, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+    for tag in order.tags:
+        if tag.strip().lower().startswith("entrega:"):
+            date_str = tag.split(":", 1)[1].strip()
+            try:
+                return datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+    return _to_ts(order.created_at)
+
+
 async def _save_order(order: Order) -> None:
     redis = _get_redis()
     await redis.set(_order_key(order.id), json.dumps(order.model_dump()))
-    await redis.zadd(_ORDERS_ZSET, {order.id: _to_ts(order.created_at)})
+    await redis.zadd(_ORDERS_ZSET, {order.id: _delivery_ts(order)})
     await redis.delete(_LIST_CACHE)  # invalidate list cache
 
 
@@ -527,7 +556,7 @@ async def _backfill_orders(force: bool = False) -> int:
             log.info("orders backfill skipped — lock active")
             return 0
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=ORDERS_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ORDERS_BACKFILL_DAYS)).strftime("%Y-%m-%d")
     try:
         upserted = await _fetch_and_upsert(f"created_at:>={cutoff}")
     except Exception as exc:
