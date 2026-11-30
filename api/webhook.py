@@ -164,6 +164,35 @@ async def send_buttons(to: str, body: str, buttons: list[dict]) -> None:
     })
 
 
+async def mark_as_read(message_id: str) -> None:
+    """Mark an incoming message as read (shows blue double ticks on sender's side)."""
+    try:
+        await _wa_post({
+            "messaging_product": "whatsapp",
+            "status": "read",
+            "message_id": message_id,
+        })
+    except Exception:
+        pass  # non-critical, never block message processing
+
+
+async def send_typing_indicator(to: str) -> None:
+    """
+    Show the typing animation to the recipient.
+    Uses the WhatsApp Cloud API typing indicator (v18+). Fails silently if unsupported.
+    Verify payload schema against Meta docs for your API version if the animation
+    doesn't appear — mark_as_read alone still gives visual read-receipt feedback.
+    """
+    try:
+        await _wa_post({
+            "messaging_product": "whatsapp",
+            "to": to,
+            "typing": {"type": "text"},
+        })
+    except Exception:
+        pass  # non-critical, degrades gracefully if unsupported
+
+
 async def send_image(to: str, url: str, caption: str = "") -> None:
     """Send an image message via URL. The URL must be publicly accessible HTTPS."""
     payload: dict[str, Any] = {
@@ -719,9 +748,14 @@ async def create_draft_order(session: dict) -> dict:
         note_parts = [f"PICKUP - {window}"]
         if card_msg.lower() != "none":
             note_parts.append(card_msg)
-        note = "\n\n".join(note_parts)
     else:
-        note = card_msg if card_msg.lower() != "none" else ""
+        note_parts = [card_msg] if card_msg.lower() != "none" else []
+
+    extra_note = session.get("extra_note", "").strip()
+    if extra_note:
+        note_parts.append(extra_note)
+
+    note = "\n\n".join(note_parts)
 
     # ── Tags ─────────────────────────────────────────────────────────────
     tags = ["Pickup"] if is_pickup else ["VENTA DOMICILIO"]
@@ -944,9 +978,8 @@ async def handle_select_category(
         await save_session(phone, session)
         await send_text(
             phone,
-            "Enter the custom item in this format:\n"
-            "*Item Name - Price*\n\n"
-            "Example: Custom Bouquet - 1500",
+            "Ingresa el artículo en este formato:\n"
+            "*Nombre - Precio*\n\nEjemplo: Bouquet Especial - 1500",
         )
 
 
@@ -982,14 +1015,20 @@ async def handle_search_query(
         await show_category_menu(phone, session, catalog)
         return
 
-    if keyword == "custom":
-        session["step"] = "CUSTOM_ITEM"
-        await save_session(phone, session)
-        await send_text(
-            phone,
-            "Enter the custom item in this format:\n"
-            "*Item Name - Price*\n\nExample: Custom Bouquet - 1500",
-        )
+    if keyword.startswith("custom"):
+        remainder = text.strip()[6:].strip()
+        if remainder and "-" in remainder:
+            # Inline format: "custom Nombre - Precio" → add directly, skip the prompt
+            await _parse_and_add_custom_item(phone, session, remainder)
+        else:
+            # Just "custom" alone → show the format prompt
+            session["step"] = "CUSTOM_ITEM"
+            await save_session(phone, session)
+            await send_text(
+                phone,
+                "Ingresa el artículo en este formato:\n"
+                "*Nombre - Precio*\n\nEjemplo: Bouquet Especial - 1500",
+            )
         return
 
     # SKU exact match (any variant) — go straight to that product
@@ -1027,19 +1066,18 @@ async def handle_search_query(
 # Step 2b — CUSTOM_ITEM
 # ---------------------------------------------------------------------------
 
-async def handle_custom_item(phone: str, session: dict, text: str) -> None:
+async def _parse_and_add_custom_item(phone: str, session: dict, text: str) -> bool:
     """
-    Parse "Item Name - Price" input.
-    Validates that price is numeric, then adds to session items.
+    Parse "Item Name - Price" text, add to cart, and move to ITEM_ACTION.
+    Returns True on success, sends an error message and returns False on bad format.
     """
-    # Split on the LAST hyphen so item names can contain hyphens
     parts = text.rsplit("-", 1)
     if len(parts) != 2:
         await send_text(
             phone,
-            "Format not recognised. Please use:\n*Item Name - Price*\n\nExample: Sunflower Mix - 850",
+            "Formato no reconocido. Usa:\n*Nombre - Precio*\n\nEjemplo: Bouquet Especial - 1500",
         )
-        return
+        return False
 
     item_name = parts[0].strip()
     price_str = parts[1].strip().replace(",", "").replace("$", "")
@@ -1047,8 +1085,8 @@ async def handle_custom_item(phone: str, session: dict, text: str) -> None:
     try:
         price = float(price_str)
     except ValueError:
-        await send_text(phone, f'"{parts[1].strip()}" is not a valid price. Please try again:')
-        return
+        await send_text(phone, f'"{parts[1].strip()}" no es un precio válido. Intenta de nuevo:')
+        return False
 
     session["items"].append({
         "title": item_name,
@@ -1059,6 +1097,12 @@ async def handle_custom_item(phone: str, session: dict, text: str) -> None:
     session["step"] = "ITEM_ACTION"
     await save_session(phone, session)
     await show_item_action(phone, session)
+    return True
+
+
+async def handle_custom_item(phone: str, session: dict, text: str) -> None:
+    """Parse "Item Name - Price" input and add to cart."""
+    await _parse_and_add_custom_item(phone, session, text)
 
 
 # ---------------------------------------------------------------------------
@@ -1271,6 +1315,8 @@ async def show_item_action(phone: str, session: dict) -> None:
     """
     Send the item-action buttons after a product is added to the cart.
     Shows the current cart summary + 3 action buttons.
+    When template data is already saved (user came back to add more items),
+    the third button returns to the ADD_OR_CONTINUE step instead of FILL_TEMPLATE.
     """
     cart_text = _build_cart_summary(session)
     last_item = session["items"][-1] if session["items"] else {}
@@ -1281,13 +1327,19 @@ async def show_item_action(phone: str, session: dict) -> None:
         "_Type_ *volver* _to remove last item._"
     )
 
+    third_button = (
+        {"id": "BTN_TEMPLATE_DONE", "title": "Continuar"}
+        if session.get("template_data_saved")
+        else {"id": "BTN_ITEMS_DONE", "title": "Done Items"}
+    )
+
     await send_buttons(
         phone,
         body=body,
         buttons=[
             {"id": "BTN_QTY_PLUS", "title": "Qty +1"},
             {"id": "BTN_ADD_MORE", "title": "Add Another"},
-            {"id": "BTN_ITEMS_DONE", "title": "Done Items"},
+            third_button,
         ],
     )
 
@@ -1317,6 +1369,12 @@ async def handle_item_action(
         session["step"] = "FILL_TEMPLATE"
         await save_session(phone, session)
         await show_order_template(phone)
+
+    elif reply_id == "BTN_TEMPLATE_DONE":
+        # Return to the "anything else?" step — template data already saved
+        session["step"] = "ADD_OR_CONTINUE"
+        await save_session(phone, session)
+        await show_add_or_continue(phone)
 
 
 # ---------------------------------------------------------------------------
@@ -1713,29 +1771,9 @@ async def show_payment_buttons(phone: str) -> None:
 async def handle_review_template(phone: str, session: dict, reply_id: str) -> None:
     """Handle the review confirmation or edit request."""
     if reply_id == "BTN_REVIEW_OK":
-        if session.get("is_pickup"):
-            session["step"] = "SELECT_PAYMENT"
-            await save_session(phone, session)
-            await show_payment_buttons(phone)
-        else:
-            # Delivery — auto-calculate fee from address
-            parsed = _parse_mx_address(session.get("recipient_address", ""))
-            fee = _get_delivery_fee(parsed["zip"])
-            if fee:
-                session["shipping_rate"] = {"title": "Envío", "price": str(fee)}
-                session["step"] = "SELECT_PAYMENT"
-                await save_session(phone, session)
-                await send_text(phone, f"Cargo de envío calculado: *${fee:,}*")
-                await show_payment_buttons(phone)
-            else:
-                session["step"] = "ENTER_SHIPPING_COST"
-                await save_session(phone, session)
-                await send_text(
-                    phone,
-                    f"No encontramos el código postal *{parsed['zip'] or 'desconocido'}*.\n\n"
-                    "Escribe la zona de entrega (ej: *San Pedro*, *Escobedo*, *Apodaca*) "
-                    "o el código postal correcto:",
-                )
+        session["step"] = "ADD_OR_CONTINUE"
+        await save_session(phone, session)
+        await show_add_or_continue(phone)
     elif reply_id == "BTN_REVIEW_EDIT":
         session["step"] = "FILL_TEMPLATE"
         await save_session(phone, session)
@@ -1835,6 +1873,122 @@ async def handle_enter_shipping_cost(phone: str, session: dict, text: str) -> No
     session["step"] = "SELECT_PAYMENT"
     await save_session(phone, session)
     await show_payment_buttons(phone)
+
+
+# ---------------------------------------------------------------------------
+# Step 4c — CONFIRM_SHIPPING_FEE
+# ---------------------------------------------------------------------------
+
+async def show_confirm_shipping_fee(phone: str, session: dict) -> None:
+    """Ask staff whether to charge the auto-calculated fee, make it free, or enter a custom amount."""
+    fee = session.get("_pending_shipping_fee")
+    if fee is not None:
+        await send_buttons(
+            phone,
+            body=f"Calculamos un cargo de envío de *${fee:,}*. ¿Cómo lo manejamos?",
+            buttons=[
+                {"id": "BTN_SHIP_CHARGE", "title": f"Cobrar ${fee:,}"},
+                {"id": "BTN_SHIP_FREE",   "title": "Envío gratis"},
+                {"id": "BTN_SHIP_OTHER",  "title": "Otro monto"},
+            ],
+        )
+    else:
+        await send_buttons(
+            phone,
+            body="No encontramos el costo de envío para esta dirección. ¿Cómo lo manejamos?",
+            buttons=[
+                {"id": "BTN_SHIP_FREE",  "title": "Envío gratis"},
+                {"id": "BTN_SHIP_OTHER", "title": "Ingresar monto"},
+                {"id": "BTN_BACK",       "title": "Volver"},
+            ],
+        )
+
+
+async def handle_confirm_shipping_fee(phone: str, session: dict, reply_id: str) -> None:
+    """Handle the shipping fee confirmation step."""
+    if reply_id == "BTN_SHIP_CHARGE":
+        fee = session.get("_pending_shipping_fee")
+        if fee is not None:
+            session["shipping_rate"] = {"title": "Envío", "price": str(fee)}
+        session.pop("_pending_shipping_fee", None)
+        session["step"] = "SELECT_PAYMENT"
+        await save_session(phone, session)
+        await show_payment_buttons(phone)
+
+    elif reply_id == "BTN_SHIP_FREE":
+        session["shipping_rate"] = None
+        session.pop("_pending_shipping_fee", None)
+        session["step"] = "SELECT_PAYMENT"
+        await save_session(phone, session)
+        await show_payment_buttons(phone)
+
+    elif reply_id == "BTN_SHIP_OTHER":
+        session.pop("_pending_shipping_fee", None)
+        session["step"] = "ENTER_SHIPPING_COST"
+        await save_session(phone, session)
+        await send_text(
+            phone,
+            "Escribe la zona (ej: *San Pedro*, *Escobedo*, *Apodaca*), "
+            "el código postal, o el monto directo (ej: *150*):",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Step 4d — ADD_OR_CONTINUE / ENTER_ORDER_NOTE
+# ---------------------------------------------------------------------------
+
+async def show_add_or_continue(phone: str) -> None:
+    """Ask staff if they want to add more products, a free-text note, or proceed."""
+    await send_buttons(
+        phone,
+        body="¿Algo más que agregar antes de continuar?",
+        buttons=[
+            {"id": "BTN_CONTINUE",    "title": "Continuar"},
+            {"id": "BTN_ADD_PRODUCT", "title": "Agregar producto"},
+            {"id": "BTN_ADD_NOTE",    "title": "Agregar nota"},
+        ],
+    )
+
+
+async def _proceed_to_shipping(phone: str, session: dict) -> None:
+    """Route to shipping confirmation (delivery) or payment (pickup)."""
+    if session.get("is_pickup"):
+        session["step"] = "SELECT_PAYMENT"
+        await save_session(phone, session)
+        await show_payment_buttons(phone)
+    else:
+        parsed = _parse_mx_address(session.get("recipient_address", ""))
+        fee = _get_delivery_fee(parsed["zip"])
+        session["_pending_shipping_fee"] = fee  # None when ZIP not found
+        session["step"] = "CONFIRM_SHIPPING_FEE"
+        await save_session(phone, session)
+        await show_confirm_shipping_fee(phone, session)
+
+
+async def handle_add_or_continue(phone: str, session: dict, reply_id: str) -> None:
+    """Handle the post-review 'anything else?' step."""
+    if reply_id == "BTN_CONTINUE":
+        await _proceed_to_shipping(phone, session)
+
+    elif reply_id == "BTN_ADD_NOTE":
+        session["step"] = "ENTER_ORDER_NOTE"
+        await save_session(phone, session)
+        await send_text(
+            phone,
+            "Escribe la nota o instrucción especial (horario, slot, etc.):",
+        )
+
+    elif reply_id == "BTN_ADD_PRODUCT":
+        session["template_data_saved"] = True
+        session["step"] = "ITEM_ACTION"
+        await save_session(phone, session)
+        await show_item_action(phone, session)
+
+
+async def handle_enter_order_note(phone: str, session: dict, text: str) -> None:
+    """Store staff note and proceed to shipping/payment."""
+    session["extra_note"] = text.strip()
+    await _proceed_to_shipping(phone, session)
 
 
 # ---------------------------------------------------------------------------
@@ -2210,15 +2364,31 @@ async def handle_back(phone: str, session: dict) -> None:
         await save_session(phone, session)
         await show_order_template(phone)
 
-    elif step == "ENTER_SHIPPING_COST":
+    elif step == "ADD_OR_CONTINUE":
         session["step"] = "REVIEW_TEMPLATE"
         await save_session(phone, session)
         await show_review_template(phone, session)
 
-    elif step == "SELECT_PAYMENT":
-        session["step"] = "REVIEW_TEMPLATE"
+    elif step == "ENTER_ORDER_NOTE":
+        session["step"] = "ADD_OR_CONTINUE"
         await save_session(phone, session)
-        await show_review_template(phone, session)
+        await show_add_or_continue(phone)
+
+    elif step == "CONFIRM_SHIPPING_FEE":
+        session.pop("_pending_shipping_fee", None)
+        session["step"] = "ADD_OR_CONTINUE"
+        await save_session(phone, session)
+        await show_add_or_continue(phone)
+
+    elif step == "ENTER_SHIPPING_COST":
+        session["step"] = "ADD_OR_CONTINUE"
+        await save_session(phone, session)
+        await show_add_or_continue(phone)
+
+    elif step == "SELECT_PAYMENT":
+        session["step"] = "ADD_OR_CONTINUE"
+        await save_session(phone, session)
+        await show_add_or_continue(phone)
 
     elif step == "CONFIRM":
         session["step"] = "SELECT_PAYMENT"
@@ -2233,16 +2403,23 @@ async def process_message(
     msg_type: str,
     text: str,
     reply_id: str,
+    message_id: str = "",
 ) -> None:
     """
     Central dispatcher for all incoming WhatsApp messages.
 
     Args:
-      phone:    Sender's phone number (international, no +).
-      msg_type: "text", "button_reply", or "list_reply".
-      text:     Normalised message text (lowercase for text type, raw for others).
-      reply_id: Interactive reply id (empty string for plain text).
+      phone:      Sender's phone number (international, no +).
+      msg_type:   "text", "button_reply", or "list_reply".
+      text:       Normalised message text (lowercase for text type, raw for others).
+      reply_id:   Interactive reply id (empty string for plain text).
+      message_id: WhatsApp message ID for read receipts / typing indicators.
     """
+    # ── 0. Read receipt + typing indicator ───────────────────────────────
+    if message_id:
+        await mark_as_read(message_id)
+        await send_typing_indicator(phone)
+
     # ── 1. Global commands (always available, bypass state machine) ───────
     text_lower = text.lower().strip()
 
@@ -2314,6 +2491,15 @@ async def process_message(
 
     elif step == "ENTER_SHIPPING_COST":
         await handle_enter_shipping_cost(phone, session, text)
+
+    elif step == "CONFIRM_SHIPPING_FEE":
+        await handle_confirm_shipping_fee(phone, session, reply_id)
+
+    elif step == "ADD_OR_CONTINUE":
+        await handle_add_or_continue(phone, session, reply_id)
+
+    elif step == "ENTER_ORDER_NOTE":
+        await handle_enter_order_note(phone, session, text)
 
     elif step in ("SELECT_DATE", "ENTER_DATE"):
         await handle_select_date(phone, session, reply_id, text)
@@ -2595,6 +2781,7 @@ async def receive_webhook(request: Request) -> JSONResponse:
 
         msg = messages[0]
         phone = msg.get("from", "")
+        message_id = msg.get("id", "")
         msg_type_raw = msg.get("type", "")  # "text", "interactive"
 
         # ── Normalise message type and extract text / reply_id ────────────
@@ -2627,7 +2814,7 @@ async def receive_webhook(request: Request) -> JSONResponse:
             return JSONResponse({"status": "ok"})
 
         # ── Dispatch ──────────────────────────────────────────────────────
-        await process_message(phone, msg_type, text, reply_id)
+        await process_message(phone, msg_type, text, reply_id, message_id)
 
     except Exception:
         log.exception("Unhandled error processing webhook")
