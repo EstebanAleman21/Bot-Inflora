@@ -1,0 +1,4 @@
+# Development / test dependencies — NOT deployed to Vercel
+pytest
+pytest-asyncio
+httpx   # already in production requirements, also needed by TestClient

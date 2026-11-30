@@ -27,6 +27,7 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from upstash_redis.asyncio import Redis
 
@@ -2687,6 +2688,28 @@ async def process_message(
 # ===========================================================================
 
 app = FastAPI(title="Inflora WhatsApp Order Bot")
+
+# ---------------------------------------------------------------------------
+# Orders board — mounted here so both apps share one Vercel ASGI entrypoint.
+# All orders logic lives in api/orders.py; nothing below touches the chatbot.
+# ---------------------------------------------------------------------------
+from .orders import router as _orders_router  # noqa: E402
+
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("ORDERS_CORS_ORIGINS", "http://localhost:5173").split(",")
+    if o.strip()
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_methods=["GET", "PATCH", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
+    allow_credentials=False,
+)
+
+app.include_router(_orders_router)
 
 
 @app.get("/api/health")
