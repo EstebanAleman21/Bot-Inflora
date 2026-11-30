@@ -89,11 +89,13 @@ def get_redis() -> Redis:
     global _redis
     if _redis is None:
         url = (
-            os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL")  # Vercel Storage integration
-            or os.getenv("UPSTASH_REDIS_REST_URL", "")        # local dev fallback
+            os.getenv("UPSTASH_REDIS_BACKUP_URL")              # new backup database
+            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL") # Vercel Storage integration
+            or os.getenv("UPSTASH_REDIS_REST_URL", "")         # local dev fallback
         )
         token = (
-            os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
+            os.getenv("UPSTASH_REDIS_BACKUP_TOKEN")
+            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
             or os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
         )
         _redis = Redis(url=url, token=token)

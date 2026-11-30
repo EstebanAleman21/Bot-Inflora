@@ -76,11 +76,13 @@ def _get_redis() -> Redis:
     global _redis
     if _redis is None:
         url = (
-            os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL")
+            os.getenv("UPSTASH_REDIS_BACKUP_URL")              # new backup database
+            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL")
             or os.getenv("UPSTASH_REDIS_REST_URL", "")
         )
         token = (
-            os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
+            os.getenv("UPSTASH_REDIS_BACKUP_TOKEN")
+            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
             or os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
         )
         _redis = Redis(url=url, token=token)
