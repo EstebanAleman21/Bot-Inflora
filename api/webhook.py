@@ -165,32 +165,21 @@ async def send_buttons(to: str, body: str, buttons: list[dict]) -> None:
 
 
 async def mark_as_read(message_id: str) -> None:
-    """Mark an incoming message as read (shows blue double ticks on sender's side)."""
+    """
+    Mark an incoming message as read and trigger the typing animation in one request.
+    Sends blue double ticks + typing indicator on the sender's side.
+    WhatsApp auto-dismisses the typing indicator when the reply is sent (or after 25s).
+    Fails silently — never blocks message processing.
+    """
     try:
         await _wa_post({
             "messaging_product": "whatsapp",
             "status": "read",
             "message_id": message_id,
+            "typing_indicator": {"type": "text"},
         })
     except Exception:
-        pass  # non-critical, never block message processing
-
-
-async def send_typing_indicator(to: str) -> None:
-    """
-    Show the typing animation to the recipient.
-    Uses the WhatsApp Cloud API typing indicator (v18+). Fails silently if unsupported.
-    Verify payload schema against Meta docs for your API version if the animation
-    doesn't appear — mark_as_read alone still gives visual read-receipt feedback.
-    """
-    try:
-        await _wa_post({
-            "messaging_product": "whatsapp",
-            "to": to,
-            "typing": {"type": "text"},
-        })
-    except Exception:
-        pass  # non-critical, degrades gracefully if unsupported
+        pass  # non-critical
 
 
 async def send_image(to: str, url: str, caption: str = "") -> None:
@@ -2418,7 +2407,6 @@ async def process_message(
     # ── 0. Read receipt + typing indicator ───────────────────────────────
     if message_id:
         await mark_as_read(message_id)
-        await send_typing_indicator(phone)
 
     # ── 1. Global commands (always available, bypass state machine) ───────
     text_lower = text.lower().strip()
