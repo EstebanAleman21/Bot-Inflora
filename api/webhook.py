@@ -1032,6 +1032,90 @@ async def show_search_prompt(phone: str) -> None:
     )
 
 
+def _build_sku_index(catalog: dict) -> dict[str, tuple[dict, dict]]:
+    """Return a lowercased SKU → (product, variant) lookup for the entire catalog."""
+    index: dict[str, tuple[dict, dict]] = {}
+    for prod in catalog["products"].values():
+        for v in prod.get("variants", []):
+            sku = (v.get("sku") or "").strip()
+            if sku:
+                index[sku.lower()] = (prod, v)
+    return index
+
+
+async def _handle_sku_batch(
+    phone: str,
+    session: dict,
+    catalog: dict,
+    text: str,
+) -> None:
+    """
+    Process a newline-separated list of SKUs with optional quantities.
+
+    Line formats accepted:
+      "H001"      →  1 unit of SKU H001
+      "H001 - 3"  →  3 units of SKU H001
+
+    Items are added directly to the cart (no SELECT_PRODUCT step).
+    A summary of added / not-found SKUs is sent before showing ITEM_ACTION.
+    """
+    sku_index = _build_sku_index(catalog)
+    added: list[str] = []
+    not_found: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # Parse "SKU - qty" or just "SKU"
+        parts = line.rsplit(" - ", 1)
+        if len(parts) == 2:
+            sku_raw = parts[0].strip()
+            try:
+                qty = max(1, int(parts[1].strip()))
+            except ValueError:
+                sku_raw = line
+                qty = 1
+        else:
+            sku_raw = line
+            qty = 1
+
+        match = sku_index.get(sku_raw.lower())
+        if match:
+            prod, variant = match
+            variant_label = variant["title"]
+            display_title = (
+                prod["title"] if variant_label.lower() == "default title"
+                else f"{prod['title']} — {variant_label}"
+            )
+            session["items"].append({
+                "variant_id": variant["id"],
+                "title": display_title,
+                "price": variant["price"],
+                "quantity": qty,
+                "is_custom": False,
+            })
+            added.append(f"  ✓ {display_title} x{qty}")
+        else:
+            not_found.append(f"  ✗ {sku_raw}")
+
+    if not added:
+        lines = ["No se encontraron los siguientes SKUs:"] + not_found
+        lines.append("\nVerifica los códigos e intenta de nuevo:")
+        await send_text(phone, "\n".join(lines))
+        return  # Stay in SEARCH_QUERY
+
+    session["step"] = "ITEM_ACTION"
+    await save_session(phone, session)
+
+    summary: list[str] = ["*Productos agregados al carrito:*"] + added
+    if not_found:
+        summary += ["\n*No encontrados:*"] + not_found
+    await send_text(phone, "\n".join(summary))
+    await show_item_action(phone, session)
+
+
 async def handle_search_query(
     phone: str,
     session: dict,
@@ -1043,6 +1127,11 @@ async def handle_search_query(
     If no matches, prompt again. Otherwise move to SELECT_PRODUCT.
     """
     keyword = text.strip().lower()
+
+    # Multi-line SKU batch (Shift+Enter separated list)
+    if "\n" in text.strip():
+        await _handle_sku_batch(phone, session, catalog, text)
+        return
 
     # Escape hatches
     if keyword == "categories":
