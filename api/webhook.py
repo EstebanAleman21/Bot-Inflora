@@ -2695,18 +2695,11 @@ app = FastAPI(title="Inflora WhatsApp Order Bot")
 # ---------------------------------------------------------------------------
 from .orders import router as _orders_router  # noqa: E402
 
-_CORS_ORIGINS = [
-    o.strip()
-    for o in os.getenv("ORDERS_CORS_ORIGINS", "http://localhost:5173").split(",")
-    if o.strip()
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_CORS_ORIGINS,
-    allow_methods=["GET", "PATCH", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key"],
-    allow_credentials=False,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(_orders_router)
