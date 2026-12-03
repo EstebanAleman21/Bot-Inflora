@@ -414,6 +414,35 @@ class TestShallowBoardMerge:
         assert result["board"]["status"] == "en_camino"
         assert result["board"]["dismissed"] is True
 
+    def _patch_printed(self, order: Order, patch_body: dict) -> dict:
+        with (
+            patch("api.orders._load_order", new=AsyncMock(return_value=order)),
+            patch("api.orders._save_order", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._save_overrides", new=AsyncMock()),
+        ):
+            resp = client.patch(f"/orders/{order.id}", json=patch_body)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def test_card_printed_at_set_and_preserved(self):
+        order = _make_order(board=_make_board(status="listo"))
+        result = self._patch_printed(order, {"board": {"card_printed_at": "2026-12-03T20:00:00+00:00"}})
+        assert result["board"]["card_printed_at"] == "2026-12-03T20:00:00+00:00"
+        assert result["board"]["status"] == "listo"
+
+    def test_card_printed_at_kept_on_other_board_changes(self):
+        order = _make_order(board=_make_board(status="listo", card_printed_at="2026-12-03T20:00:00+00:00"))
+        result = self._patch_printed(order, {"board": {"status": "en_camino"}})
+        assert result["board"]["card_printed_at"] == "2026-12-03T20:00:00+00:00"
+        result = self._patch_printed(order, {"note": "x"})
+        assert result["board"]["card_printed_at"] == "2026-12-03T20:00:00+00:00"
+
+    def test_card_printed_at_empty_string_clears(self):
+        order = _make_order(board=_make_board(card_printed_at="2026-12-03T20:00:00+00:00"))
+        result = self._patch_printed(order, {"board": {"card_printed_at": ""}})
+        assert result["board"]["card_printed_at"] is None
+
 
 # ===========================================================================
 # 3. Wholesale replacement of shipping_address and note_attributes
