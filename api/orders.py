@@ -192,6 +192,7 @@ class LineItem(BaseModel):
     price: float          # unit price
     sku: Optional[str] = None
     image_url: Optional[str] = None
+    product_tags: list[str] = []   # Shopify product tags, e.g. 'tarjeta cuidado: orquidea'
 
 
 class NoteAttribute(BaseModel):
@@ -321,6 +322,7 @@ def _shopify_node_to_order(node: dict, existing_board: dict | None = None) -> Or
                 ),
                 sku=variant.get("sku") or None,
                 image_url=img.get("url") or img.get("src") or None,
+                product_tags=list((variant.get("product") or {}).get("tags") or []),
             )
         )
 
@@ -489,7 +491,7 @@ query FetchOrders($query: String!, $cursor: String) {
               quantity
               originalUnitPriceSet { shopMoney { amount } }
               image { url }
-              variant { sku image { url } product { featuredImage { url } } }
+              variant { sku image { url } product { featuredImage { url } tags } }
             }
           }
         }
@@ -783,7 +785,7 @@ query LineImages($id: ID!) {
         node {
           id
           image { url }
-          variant { image { url } product { featuredImage { url } } }
+          variant { image { url } product { featuredImage { url } tags } }
         }
       }
     }
