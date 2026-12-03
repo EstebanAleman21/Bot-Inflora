@@ -550,6 +550,8 @@ async def _fetch_and_upsert(shopify_query: str, max_pages: int = 20) -> int:
         if cursor:
             variables["cursor"] = cursor
         resp = await _gql(_ORDERS_GQL_QUERY, variables)
+        if resp.get("errors"):   # GraphQL returns HTTP 200 even for a bad query/search
+            raise RuntimeError(f"Shopify GraphQL errors: {resp['errors']}")
         orders_data = (resp.get("data") or {}).get("orders") or {}
         for edge in orders_data.get("edges") or []:
             await _upsert_node(edge["node"])
@@ -614,7 +616,8 @@ async def _sync_recent(force: bool = False) -> int:
         since = max(since, started - timedelta(days=ORDERS_WINDOW_DAYS))
 
         n = await asyncio.wait_for(
-            _fetch_and_upsert("updated_at:>=" + since.strftime("%Y-%m-%dT%H:%M:%SZ")),
+            # Shopify search syntax: values containing ':' (timestamps) must be quoted.
+            _fetch_and_upsert("updated_at:>='" + since.strftime("%Y-%m-%dT%H:%M:%SZ") + "'"),
             timeout=_SYNC_BUDGET,
         )
         await redis.set(_SYNC_AT, started.isoformat())
