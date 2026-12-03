@@ -180,6 +180,7 @@ class BoardState(BaseModel):
     history: list[HistoryEntry]
     line_pos: Optional[float] = None   # position in the "Fila" (next-up line); None = not in line, lower = sooner
     items: dict[str, ItemState] = {}   # per-item status/Fila; empty = every item follows the order status
+    card_printed_at: Optional[str] = None   # ISO time the gift card was last confirmed printed; None = not printed
 
 
 class Customer(BaseModel):
@@ -237,6 +238,7 @@ class BoardPatch(BaseModel):
     internal_notes: Optional[str] = None
     line_pos: Optional[float] = None   # send a negative number to take the order out of the line
     items: Optional[dict[str, ItemPatch]] = None   # per line item id; order status is re-derived (least advanced item)
+    card_printed_at: Optional[str] = None   # ISO time = mark the card printed; "" = mark it not printed
 
 
 class OrderPatch(BaseModel):
@@ -529,15 +531,11 @@ async def _upsert_node(node: dict) -> None:
     # Shopify says it is cancelled but the board doesn't know yet (missed webhook).
     if node.get("cancelledAt") and order.board.status != "cancelado":
         now = datetime.now(timezone.utc).isoformat()
-        order.board = BoardState(
-            status="cancelado",
-            dismissed=order.board.dismissed,
-            internal_notes=order.board.internal_notes,
-            updated_at=now,
-            history=list(order.board.history) + [HistoryEntry(status="cancelado", at=now)],
-            line_pos=order.board.line_pos,
-            items=order.board.items,
-        )
+        order.board = order.board.model_copy(update={
+            "status": "cancelado",
+            "updated_at": now,
+            "history": list(order.board.history) + [HistoryEntry(status="cancelado", at=now)],
+        })
     await _save_order(order)
 
 
@@ -783,18 +781,15 @@ async def patch_order(
                 else order.board.line_pos
             ),
             items=items,
+            card_printed_at=(
+                (bp.card_printed_at or None)
+                if bp.card_printed_at is not None
+                else order.board.card_printed_at
+            ),
         )
     else:
         # spec: always set updated_at
-        order.board = BoardState(
-            status=order.board.status,
-            dismissed=order.board.dismissed,
-            internal_notes=order.board.internal_notes,
-            updated_at=now,
-            history=list(order.board.history),
-            line_pos=order.board.line_pos,
-            items=order.board.items,
-        )
+        order.board = order.board.model_copy(update={"updated_at": now})
 
     # -- Delivery fields: saved locally only (never sent to Shopify) -------
     ov = await _load_overrides(order_id)
@@ -901,15 +896,11 @@ async def shopify_order_webhook(request: Request) -> Response:
         new_history = list(order.board.history) + [
             HistoryEntry(status="cancelado", at=now)
         ]
-        order.board = BoardState(
-            status="cancelado",
-            dismissed=order.board.dismissed,
-            internal_notes=order.board.internal_notes,
-            updated_at=now,
-            history=new_history,
-            line_pos=order.board.line_pos,
-            items=order.board.items,
-        )
+        order.board = order.board.model_copy(update={
+            "status": "cancelado",
+            "updated_at": now,
+            "history": new_history,
+        })
 
     await _save_order(order)
     log.info("Shopify webhook %s processed — order %s", topic, order.name)
