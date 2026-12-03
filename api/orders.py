@@ -56,6 +56,8 @@ ORDERS_BACKFILL_DAYS: int = int(os.getenv("ORDERS_BACKFILL_DAYS", "30"))
 
 SHOPIFY_GQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{SHOPIFY_VERSION}/graphql.json"
 
+_STATUS_FLOW = ["nuevo", "preparando", "listo", "en_camino", "entregado"]  # least → most advanced
+
 VALID_STATUSES: frozenset[str] = frozenset(
     {"nuevo", "preparando", "listo", "en_camino", "entregado", "cancelado"}
 )
@@ -159,6 +161,17 @@ class HistoryEntry(BaseModel):
     at: str
 
 
+class ItemState(BaseModel):
+    """Per-product progress inside a multi-item order (keyed by line item id)."""
+    status: BoardStatus
+    line_pos: Optional[float] = None   # position of THIS item in the Fila
+
+
+class ItemPatch(BaseModel):
+    status: Optional[BoardStatus] = None
+    line_pos: Optional[float] = None   # negative = take the item out of the line
+
+
 class BoardState(BaseModel):
     status: BoardStatus
     dismissed: bool
@@ -166,6 +179,7 @@ class BoardState(BaseModel):
     updated_at: str
     history: list[HistoryEntry]
     line_pos: Optional[float] = None   # position in the "Fila" (next-up line); None = not in line, lower = sooner
+    items: dict[str, ItemState] = {}   # per-item status/Fila; empty = every item follows the order status
 
 
 class Customer(BaseModel):
@@ -222,6 +236,7 @@ class BoardPatch(BaseModel):
     dismissed: Optional[bool] = None
     internal_notes: Optional[str] = None
     line_pos: Optional[float] = None   # send a negative number to take the order out of the line
+    items: Optional[dict[str, ItemPatch]] = None   # per line item id; order status is re-derived (least advanced item)
 
 
 class OrderPatch(BaseModel):
@@ -521,6 +536,7 @@ async def _upsert_node(node: dict) -> None:
             updated_at=now,
             history=list(order.board.history) + [HistoryEntry(status="cancelado", at=now)],
             line_pos=order.board.line_pos,
+            items=order.board.items,
         )
     await _save_order(order)
 
@@ -716,10 +732,37 @@ async def patch_order(
     # -- Board: shallow merge + history -----------------------------------
     if patch.board is not None:
         bp = patch.board
+        items = dict(order.board.items)
         new_status: BoardStatus = bp.status or order.board.status  # type: ignore[assignment]
+
+        if bp.items:
+            # Per-item change: materialize every item (they inherit the order status), merge,
+            # then the order status becomes the least advanced item.
+            for li in order.line_items:
+                items.setdefault(li.id, ItemState(status=order.board.status))
+            for iid, ip in bp.items.items():
+                cur = items.get(iid)
+                if cur is None:
+                    continue
+                items[iid] = ItemState(
+                    status=ip.status or cur.status,
+                    line_pos=(
+                        (None if ip.line_pos < 0 else ip.line_pos)
+                        if ip.line_pos is not None
+                        else cur.line_pos
+                    ),
+                )
+            if not bp.status and order.board.status != "cancelado":
+                flow = [s_ for s_ in _STATUS_FLOW if any(i.status == s_ for i in items.values())]
+                if flow:
+                    new_status = flow[0]  # type: ignore[assignment]
+        elif bp.status and items:
+            # Order-level status change (edit modal): every item follows it.
+            items = {k: ItemState(status=bp.status, line_pos=v.line_pos) for k, v in items.items()}
+
         new_history = list(order.board.history)
-        if bp.status and bp.status != order.board.status:
-            new_history.append(HistoryEntry(status=bp.status, at=now))
+        if new_status != order.board.status:
+            new_history.append(HistoryEntry(status=new_status, at=now))
 
         order.board = BoardState(
             status=new_status,
@@ -736,6 +779,7 @@ async def patch_order(
                 if bp.line_pos is not None
                 else order.board.line_pos
             ),
+            items=items,
         )
     else:
         # spec: always set updated_at
@@ -746,6 +790,7 @@ async def patch_order(
             updated_at=now,
             history=list(order.board.history),
             line_pos=order.board.line_pos,
+            items=order.board.items,
         )
 
     # -- Delivery fields: saved locally only (never sent to Shopify) -------
@@ -860,6 +905,7 @@ async def shopify_order_webhook(request: Request) -> Response:
             updated_at=now,
             history=new_history,
             line_pos=order.board.line_pos,
+            items=order.board.items,
         )
 
     await _save_order(order)
