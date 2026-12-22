@@ -2481,6 +2481,10 @@ app.add_middleware(
 
 app.include_router(_orders_router)
 
+from .promo.router import router as _promo_router  # noqa: E402
+
+app.include_router(_promo_router)
+
 
 @app.get("/api/health")
 async def health(check: str = "") -> JSONResponse:

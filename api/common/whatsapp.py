@@ -8,29 +8,29 @@ import httpx
 from .config import WA_API_URL, WA_TOKEN
 
 
-async def _wa_post(payload: dict) -> dict:
+async def _wa_post(payload: dict, *, url: str | None = None, token: str | None = None) -> dict:
     """
     POST a payload to the WhatsApp Cloud API messages endpoint.
     Returns the parsed JSON response (or raises on HTTP errors).
     """
     headers = {
-        "Authorization": f"Bearer {WA_TOKEN}",
+        "Authorization": f"Bearer {token or WA_TOKEN}",
         "Content-Type": "application/json",
     }
     async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(WA_API_URL, json=payload, headers=headers)
+        resp = await client.post(url or WA_API_URL, json=payload, headers=headers)
         resp.raise_for_status()
         return resp.json()
 
 
-async def send_text(to: str, body: str) -> None:
+async def send_text(to: str, body: str, *, url: str | None = None, token: str | None = None) -> None:
     """Send a plain-text WhatsApp message to *to* (international phone number)."""
     await _wa_post({
         "messaging_product": "whatsapp",
         "to": to,
         "type": "text",
         "text": {"body": body},
-    })
+    }, url=url, token=token)
 
 
 async def send_buttons(to: str, body: str, buttons: list[dict]) -> None:

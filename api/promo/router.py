@@ -1,0 +1,67 @@
+"""
+Promo bot inbound webhook (separate WhatsApp number from the order bot).
+
+  GET  /api/promo/webhook   Meta verification handshake
+  POST /api/promo/webhook   Inbound messages: STOP/BAJA opts out, ALTA opts in.
+                            Anything else gets a short help text.
+Always returns 200 so Meta does not retry.
+"""
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse
+
+from ..common.whatsapp import send_text
+from . import optin
+from .config import PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/promo", tags=["promo"])
+
+MSG_OPTED_OUT = "Listo, ya no recibirás promociones de INFLORA. Escribe *ALTA* si quieres volver a recibirlas."
+MSG_OPTED_IN = "¡Gracias! Te enviaremos promociones de INFLORA. Escribe *BAJA* en cualquier momento para dejar de recibirlas."
+MSG_HELP = "Escribe *ALTA* para recibir promociones de INFLORA o *BAJA* para dejar de recibirlas."
+
+
+async def _reply(phone: str, body: str) -> None:
+    await send_text(phone, body, url=PROMO_WA_API_URL, token=PROMO_WA_TOKEN)
+
+
+async def handle_inbound(phone: str, text: str) -> None:
+    kind = optin.parse_keyword(text)
+    if kind == "optout":
+        await optin.record_optout(phone, "whatsapp_keyword")
+        await _reply(phone, MSG_OPTED_OUT)
+    elif kind == "optin":
+        await optin.record_optin(phone, "whatsapp_keyword")
+        await _reply(phone, MSG_OPTED_IN)
+    else:
+        await _reply(phone, MSG_HELP)
+
+
+@router.get("/webhook")
+async def verify(request: Request) -> Response:
+    q = request.query_params
+    if (q.get("hub.mode") == "subscribe" and PROMO_WA_VERIFY_TOKEN
+            and q.get("hub.verify_token") == PROMO_WA_VERIFY_TOKEN):
+        return PlainTextResponse(q.get("hub.challenge", ""))
+    return Response(status_code=403)
+
+
+@router.post("/webhook")
+async def receive(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        value = body["entry"][0]["changes"][0]["value"]
+        msg = (value.get("messages") or [None])[0]
+        if msg and msg.get("type") == "text":
+            await handle_inbound(msg.get("from", ""), msg["text"].get("body", ""))
+        elif msg and msg.get("type") == "interactive":
+            # Button replies (e.g. a "Dejar de recibir" quick-reply on a template).
+            reply = msg["interactive"].get("button_reply") or {}
+            await handle_inbound(msg.get("from", ""), reply.get("title", ""))
+    except Exception:
+        log.exception("Unhandled error in promo webhook")
+    return JSONResponse({"status": "ok"})
