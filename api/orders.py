@@ -30,22 +30,15 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
-import httpx
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel
-from upstash_redis.asyncio import Redis
 
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Config  (reads same env vars as webhook.py for Shopify; adds its own)
+# Config  (board-specific; shared Shopify/WhatsApp/Redis config is in api/common/)
 # ---------------------------------------------------------------------------
 
-SHOPIFY_DOMAIN: str = os.getenv("SHOPIFY_STORE_DOMAIN", "")
-SHOPIFY_VERSION: str = os.getenv("SHOPIFY_API_VERSION", "2025-01")
-SHOPIFY_CLIENT_ID: str = os.getenv("SHOPIFY_CLIENT_ID", "")
-SHOPIFY_CLIENT_SECRET: str = os.getenv("SHOPIFY_CLIENT_SECRET", "")
-SHOPIFY_STATIC_TOKEN: str = os.getenv("SHOPIFY_ADMIN_TOKEN", "")
 SHOPIFY_WEBHOOK_SECRET: str = os.getenv("SHOPIFY_WEBHOOK_SECRET", "")
 
 ORDERS_API_KEY: str = os.getenv("ORDERS_API_KEY", "")
@@ -53,8 +46,6 @@ ORDERS_WINDOW_DAYS: int = int(os.getenv("ORDERS_WINDOW_DAYS", "30"))
 # How far back to look in Shopify when backfilling — intentionally wider than the
 # display window so orders created weeks ago but scheduled for today are found.
 ORDERS_BACKFILL_DAYS: int = int(os.getenv("ORDERS_BACKFILL_DAYS", "30"))
-
-SHOPIFY_GQL_URL = f"https://{SHOPIFY_DOMAIN}/admin/api/{SHOPIFY_VERSION}/graphql.json"
 
 _STATUS_FLOW = ["nuevo", "preparando", "listo", "en_camino", "entregado"]  # least → most advanced
 
@@ -71,82 +62,14 @@ _LIST_CACHE = "board:orders:list"   # serialised list; invalidated on any write
 _LIST_CACHE_TTL = 120               # seconds — no frontend polling, 2 min is plenty
 
 # ---------------------------------------------------------------------------
-# Redis singleton  (fully independent from webhook.py's _redis)
+# Redis + Shopify clients now live in api/common/ (shared with the promo bot).
+# The private names below are kept so the rest of this module is unchanged.
+# The "shopify:token" Redis cache key is shared with the order chatbot.
 # ---------------------------------------------------------------------------
 
-_redis: Redis | None = None
-
-
-def _get_redis() -> Redis:
-    global _redis
-    if _redis is None:
-        url = (
-            os.getenv("UPSTASH_REDIS_BACKUP_URL")              # new backup database
-            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL")
-            or os.getenv("UPSTASH_REDIS_REST_URL", "")
-        )
-        token = (
-            os.getenv("UPSTASH_REDIS_BACKUP_TOKEN")
-            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
-            or os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
-        )
-        _redis = Redis(url=url, token=token)
-    return _redis
-
-
-# ---------------------------------------------------------------------------
-# Shopify GQL client  (independent from webhook.py's _shopify_gql)
-# Shares the "shopify:token" Redis cache key so both modules reuse the same
-# access token without fighting over refresh.
-# ---------------------------------------------------------------------------
-
-async def _shopify_token() -> str:
-    """Return a valid Shopify Admin API access token."""
-    if SHOPIFY_STATIC_TOKEN:
-        return SHOPIFY_STATIC_TOKEN
-
-    redis = _get_redis()
-    cached = await redis.get("shopify:token")   # shared cache with webhook.py
-    if cached:
-        return str(cached)
-
-    token_url = f"https://{SHOPIFY_DOMAIN}/admin/oauth/access_token"
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            token_url,
-            data={
-                "client_id": SHOPIFY_CLIENT_ID,
-                "client_secret": SHOPIFY_CLIENT_SECRET,
-                "grant_type": "client_credentials",
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-
-    token: str = data["access_token"]
-    ttl = int(data.get("expires_in", 86400)) - 60
-    await redis.set("shopify:token", token, ex=ttl)
-    return token
-
-
-async def _gql(query: str, variables: dict[str, Any] | None = None) -> dict:
-    """Execute a Shopify Admin GraphQL request."""
-    token = await _shopify_token()
-    payload: dict[str, Any] = {"query": query}
-    if variables:
-        payload["variables"] = variables
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            SHOPIFY_GQL_URL,
-            json=payload,
-            headers={
-                "X-Shopify-Access-Token": token,
-                "Content-Type": "application/json",
-            },
-        )
-        resp.raise_for_status()
-        return resp.json()
+from .common.redis_client import get_redis as _get_redis  # noqa: E402,F401
+from .common.shopify import get_shopify_token as _shopify_token  # noqa: E402,F401
+from .common.shopify import shopify_gql as _gql  # noqa: E402,F401
 
 
 # ---------------------------------------------------------------------------

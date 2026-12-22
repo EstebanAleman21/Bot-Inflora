@@ -25,37 +25,43 @@ from datetime import date, timedelta
 from typing import Any
 
 import httpx
-from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from upstash_redis.asyncio import Redis
-
 # ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
 
-load_dotenv()  # no-op in production (Vercel injects env vars directly)
-
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# Environment variables
-# ---------------------------------------------------------------------------
-
-WA_VERIFY_TOKEN: str = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
-WA_TOKEN: str = os.getenv("WHATSAPP_TOKEN", "")
-WA_PHONE_ID: str = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
-WA_API_VERSION: str = os.getenv("WHATSAPP_API_VERSION", "v21.0")
-
-SHOPIFY_DOMAIN: str = os.getenv("SHOPIFY_STORE_DOMAIN", "")
-SHOPIFY_VERSION: str = os.getenv("SHOPIFY_API_VERSION", "2025-01")
-# New Dev Dashboard apps use client_credentials (expiring tokens).
-# Legacy admin-created apps can still set SHOPIFY_ADMIN_TOKEN as a static fallback.
-SHOPIFY_CLIENT_ID: str = os.getenv("SHOPIFY_CLIENT_ID", "")
-SHOPIFY_CLIENT_SECRET: str = os.getenv("SHOPIFY_CLIENT_SECRET", "")
-SHOPIFY_STATIC_TOKEN: str = os.getenv("SHOPIFY_ADMIN_TOKEN", "")
+# Shared infrastructure lives in api/common/ (also used by the promo bot).
+# Names are re-exported here so the rest of this module is unchanged.
+from .common.config import (  # noqa: E402,F401
+    SHOPIFY_CLIENT_ID,
+    SHOPIFY_CLIENT_SECRET,
+    SHOPIFY_DOMAIN,
+    SHOPIFY_GQL_URL,
+    SHOPIFY_STATIC_TOKEN,
+    SHOPIFY_VERSION,
+    WA_API_URL,
+    WA_API_VERSION,
+    WA_PHONE_ID,
+    WA_TOKEN,
+    WA_VERIFY_TOKEN,
+)
+from .common.redis_client import get_redis  # noqa: E402,F401
+from .common.shopify import get_shopify_token as _get_shopify_token  # noqa: E402,F401
+from .common.shopify import shopify_gql as _shopify_gql  # noqa: E402,F401
+from .common.whatsapp import (  # noqa: E402,F401
+    _wa_post,
+    mark_as_read,
+    send_buttons,
+    send_image,
+    send_list,
+    send_text,
+)
 
 BANK_IMAGE_URL: str = (
     os.getenv("BANK_IMAGE_URL")
@@ -65,264 +71,9 @@ BANK_IMAGE_URL: str = (
     )
 )
 
-# Derived URLs
-WA_API_URL = f"https://graph.facebook.com/{WA_API_VERSION}/{WA_PHONE_ID}/messages"
-SHOPIFY_GQL_URL = (
-    f"https://{SHOPIFY_DOMAIN}/admin/api/{SHOPIFY_VERSION}/graphql.json"
-)
-
 # Redis TTLs (seconds)
 SESSION_TTL = 1800   # 30 min — session expires after inactivity
 CATALOG_TTL = 1800   # 30 min — catalog cache
-
-# ---------------------------------------------------------------------------
-# Redis client (singleton, lazily initialised)
-# ---------------------------------------------------------------------------
-# Vercel's Upstash Storage integration injects KV-prefixed variable names.
-# We read those explicitly and fall back to the plain names for local dev.
-
-_redis: Redis | None = None
-
-
-def get_redis() -> Redis:
-    """Return the shared async Redis client, creating it on first call."""
-    global _redis
-    if _redis is None:
-        url = (
-            os.getenv("UPSTASH_REDIS_BACKUP_URL")              # new backup database
-            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_URL") # Vercel Storage integration
-            or os.getenv("UPSTASH_REDIS_REST_URL", "")         # local dev fallback
-        )
-        token = (
-            os.getenv("UPSTASH_REDIS_BACKUP_TOKEN")
-            or os.getenv("UPSTASH_REDIS_REST_KV_REST_API_TOKEN")
-            or os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
-        )
-        _redis = Redis(url=url, token=token)
-    return _redis
-
-
-# ===========================================================================
-# SECTION 1 — WhatsApp Cloud API helpers
-# ===========================================================================
-
-async def _wa_post(payload: dict) -> dict:
-    """
-    POST a payload to the WhatsApp Cloud API messages endpoint.
-    Returns the parsed JSON response (or raises on HTTP errors).
-    """
-    headers = {
-        "Authorization": f"Bearer {WA_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(WA_API_URL, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
-
-
-async def send_text(to: str, body: str) -> None:
-    """Send a plain-text WhatsApp message to *to* (international phone number)."""
-    await _wa_post({
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "text",
-        "text": {"body": body},
-    })
-
-
-async def send_buttons(to: str, body: str, buttons: list[dict]) -> None:
-    """
-    Send an interactive reply-buttons message.
-
-    Meta limits:
-      - Maximum 3 buttons per message.
-      - Button title max 20 characters (enforced by truncation).
-      - Each button id must be unique.
-
-    Each button dict: {"id": str, "title": str}
-    """
-    # Enforce Meta limits
-    buttons = buttons[:3]
-    safe_buttons = [
-        {
-            "type": "reply",
-            "reply": {
-                "id": btn["id"],
-                "title": btn["title"][:20],
-            },
-        }
-        for btn in buttons
-    ]
-
-    await _wa_post({
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "interactive",
-        "interactive": {
-            "type": "button",
-            "body": {"text": body},
-            "action": {"buttons": safe_buttons},
-        },
-    })
-
-
-async def mark_as_read(message_id: str) -> None:
-    """
-    Mark an incoming message as read and trigger the typing animation in one request.
-    Sends blue double ticks + typing indicator on the sender's side.
-    WhatsApp auto-dismisses the typing indicator when the reply is sent (or after 25s).
-    Fails silently — never blocks message processing.
-    """
-    try:
-        await _wa_post({
-            "messaging_product": "whatsapp",
-            "status": "read",
-            "message_id": message_id,
-            "typing_indicator": {"type": "text"},
-        })
-    except Exception:
-        pass  # non-critical
-
-
-async def send_image(to: str, url: str, caption: str = "") -> None:
-    """Send an image message via URL. The URL must be publicly accessible HTTPS."""
-    payload: dict[str, Any] = {
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "image",
-        "image": {"link": url},
-    }
-    if caption:
-        payload["image"]["caption"] = caption
-    await _wa_post(payload)
-
-
-async def send_list(
-    to: str,
-    body: str,
-    button_text: str,
-    section_title: str,
-    rows: list[dict],
-) -> None:
-    """
-    Send an interactive list message.
-
-    Meta limits:
-      - Maximum 10 rows total.
-      - Row title max 24 characters.
-      - Row description max 72 characters.
-
-    Each row dict: {"id": str, "title": str, "description": str}
-
-    The description is a good place to put the full product name + price so
-    that truncated 24-char titles remain informative to staff.
-    """
-    rows = rows[:10]
-    safe_rows = [
-        {
-            "id": row["id"],
-            "title": row["title"][:24],
-            "description": row.get("description", "")[:72],
-        }
-        for row in rows
-    ]
-
-    await _wa_post({
-        "messaging_product": "whatsapp",
-        "to": to,
-        "type": "interactive",
-        "interactive": {
-            "type": "list",
-            "body": {"text": body},
-            "action": {
-                "button": button_text[:20],
-                "sections": [
-                    {"title": section_title[:24], "rows": safe_rows}
-                ],
-            },
-        },
-    })
-
-
-# ===========================================================================
-# SECTION 2 — Shopify GraphQL helpers
-# ===========================================================================
-
-async def _get_shopify_token() -> str:
-    """
-    Return a valid Shopify Admin API access token.
-
-    Strategy (in order):
-      1. If SHOPIFY_ADMIN_TOKEN is set (legacy static token), use it directly.
-      2. Otherwise use SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET to request a
-         short-lived token via the OAuth2 client_credentials grant. The token
-         is cached in Redis under "shopify:token" with a TTL 60s shorter than
-         its actual expiry so we refresh it before it goes stale.
-    """
-    # Static token path (legacy admin-created apps)
-    if SHOPIFY_STATIC_TOKEN:
-        return SHOPIFY_STATIC_TOKEN
-
-    # Validate required config before attempting a network call
-    missing = [
-        name for name, val in [
-            ("SHOPIFY_STORE_DOMAIN", SHOPIFY_DOMAIN),
-            ("SHOPIFY_CLIENT_ID", SHOPIFY_CLIENT_ID),
-            ("SHOPIFY_CLIENT_SECRET", SHOPIFY_CLIENT_SECRET),
-        ] if not val
-    ]
-    if missing:
-        raise ValueError(f"Missing env vars: {', '.join(missing)}")
-
-    redis = get_redis()
-
-    # Check Redis cache first
-    cached = await redis.get("shopify:token")
-    if cached:
-        return cached
-
-    # Fetch a fresh token via client_credentials
-    token_url = f"https://{SHOPIFY_DOMAIN}/admin/oauth/access_token"
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            token_url,
-            data={
-                "client_id": SHOPIFY_CLIENT_ID,
-                "client_secret": SHOPIFY_CLIENT_SECRET,
-                "grant_type": "client_credentials",
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-
-    token: str = data["access_token"]
-    # Cache with a 60s safety buffer before actual expiry (default ~24h)
-    ttl = int(data.get("expires_in", 86400)) - 60
-    await redis.set("shopify:token", token, ex=ttl)
-    log.info("Fetched fresh Shopify access token (TTL %ds)", ttl)
-    return token
-
-
-async def _shopify_gql(query: str, variables: dict | None = None) -> dict:
-    """
-    Execute a Shopify Admin GraphQL request and return the parsed response.
-    Raises httpx.HTTPStatusError on non-2xx responses.
-    """
-    token = await _get_shopify_token()
-    headers = {
-        "X-Shopify-Access-Token": token,
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {"query": query}
-    if variables:
-        payload["variables"] = variables
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(SHOPIFY_GQL_URL, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
-
 
 # ---------------------------------------------------------------------------
 # Catalog caching
