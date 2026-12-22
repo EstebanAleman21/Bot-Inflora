@@ -7,8 +7,7 @@ Redis layout
                                 "at": ISO-8601, "history": [{"status","source","at"}, ...]}
   promo:optin:index     zset  member = phone, score = last-change unix ts
 
-Phones are stored as digits only, international format without "+" (e.g. 5218112345678),
-the same format WhatsApp uses.  A phone with no record has NOT consented and must not be messaged.
+Phones are stored in the canonical form from normalize_phone() (e.g. 528112345678).  A phone with no record has NOT consented and must not be messaged.
 """
 from __future__ import annotations
 
@@ -34,8 +33,19 @@ _OPTIN_WORDS = frozenset({"alta", "suscribir", "suscribirme", "start", "quiero p
 
 
 def normalize_phone(raw: str) -> str:
-    """Digits only. Returns "" when the input has no digits."""
-    return re.sub(r"\D", "", raw or "")
+    """Canonical key for a phone: digits only, no "+".
+
+    Mexican numbers appear as 10 digits, 52+10, or the legacy 521+10 (WhatsApp used
+    "521…" for mobiles). All three collapse to 52+10 so a STOP that arrives as
+    521811… still matches a consent stored as 52811…. Other countries: digits as given.
+    Returns "" when the input has no digits.
+    """
+    d = re.sub(r"\D", "", raw or "")
+    if len(d) == 10:
+        return "52" + d
+    if len(d) == 13 and d.startswith("521"):
+        return "52" + d[3:]
+    return d
 
 
 def parse_keyword(text: str) -> Literal["optin", "optout"] | None:

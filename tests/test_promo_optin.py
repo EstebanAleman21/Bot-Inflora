@@ -24,6 +24,9 @@ class FakeRedis:
     async def zadd(self, k, m):
         self.z.setdefault(k, {}).update(m)
 
+    async def zrange(self, k, a, b):
+        return [m for m, _ in sorted(self.z.get(k, {}).items(), key=lambda kv: kv[1])]
+
 
 @pytest.fixture
 def redis():
@@ -50,6 +53,19 @@ class TestConsent:
     def test_normalize_phone(self):
         assert optin.normalize_phone("+52 (81) 1234-5678") == "528112345678"
         assert optin.normalize_phone("") == ""
+
+    @pytest.mark.parametrize("raw", ["8112345678", "528112345678", "5218112345678", "+52 1 81 1234 5678"])
+    def test_mexican_forms_collapse_to_one_key(self, raw):
+        assert optin.normalize_phone(raw) == "528112345678"
+
+    def test_non_mexican_untouched(self):
+        assert optin.normalize_phone("+1 212 555 1234") == "12125551234"
+
+    @pytest.mark.asyncio
+    async def test_baja_from_legacy_521_form_matches_stored_consent(self, redis):
+        await optin.record_optin("528112345678", "in_store")
+        await optin.record_optout("5218112345678", "whatsapp_keyword")
+        assert not await optin.is_sendable("528112345678")
 
     @pytest.mark.asyncio
     async def test_unknown_phone_is_not_sendable(self, redis):
@@ -100,14 +116,14 @@ class TestWebhook:
         with patch.object(promo_router_mod, "send_text", send):
             r = client.post("/api/promo/webhook", json=_msg("5218112345678", "BAJA"))
         assert r.status_code == 200
-        assert redis.kv[optin.OPTIN_KEY + "5218112345678"].count("opted_out") >= 1
+        assert redis.kv[optin.OPTIN_KEY + "528112345678"].count("opted_out") >= 1
         assert send.await_args.args[1] == promo_router_mod.MSG_OPTED_OUT
 
     def test_alta_opts_in(self, redis):
         send = AsyncMock()
         with patch.object(promo_router_mod, "send_text", send):
             client.post("/api/promo/webhook", json=_msg("5218112345678", "alta"))
-        assert '"status": "opted_in"' in redis.kv[optin.OPTIN_KEY + "5218112345678"]
+        assert '"status": "opted_in"' in redis.kv[optin.OPTIN_KEY + "528112345678"]
 
     def test_other_text_changes_nothing_and_sends_help(self, redis):
         send = AsyncMock()
