@@ -1,0 +1,181 @@
+"""Tests for the live consent check and the Shopify opt-out write-back (all I/O mocked)."""
+from __future__ import annotations
+
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api.promo import admin, consent, optin, writeback
+from tests.test_promo_optin import FakeRedis
+
+
+def _shop(state, ts="2026-01-10T00:00:00Z"):
+    return {"marketingState": state, "marketingOptInLevel": "SINGLE_OPT_IN", "consentUpdatedAt": ts}
+
+
+def _local(status, at, source="whatsapp_keyword"):
+    return {"status": status, "at": at, "source": source}
+
+
+@pytest.fixture
+def redis():
+    r = FakeRedis()
+    with patch("api.promo.optin.get_redis", return_value=r), patch("api.promo.writeback.get_redis", return_value=r):
+        yield r
+
+
+class TestDecide:
+    def test_no_events_means_not_sendable(self):
+        assert consent.decide(None, None) == (False, "no_consent")
+        assert consent.decide(_shop("NOT_SUBSCRIBED"), None) == (False, "no_consent")
+        assert consent.decide(_shop("PENDING"), None) == (False, "no_consent")
+
+    def test_shopify_subscribed(self):
+        assert consent.decide(_shop("SUBSCRIBED"), None) == (True, "opted_in_via_shopify")
+
+    def test_shopify_unsubscribed(self):
+        assert consent.decide(_shop("UNSUBSCRIBED"), None) == (False, "opted_out_via_shopify")
+
+    def test_newer_local_optout_beats_older_shopify_subscription(self):
+        assert consent.decide(_shop("SUBSCRIBED", "2026-01-01T00:00:00Z"), _local("opted_out", "2026-06-01T00:00:00+00:00")) == (False, "opted_out_via_local")
+
+    def test_newer_shopify_resubscribe_beats_older_local_optout(self):
+        assert consent.decide(_shop("SUBSCRIBED", "2026-09-01T00:00:00Z"), _local("opted_out", "2026-06-01T00:00:00+00:00")) == (True, "opted_in_via_shopify")
+
+    def test_tie_goes_to_optout(self):
+        assert consent.decide(_shop("SUBSCRIBED", "2026-06-01T00:00:00+00:00"), _local("opted_out", "2026-06-01T00:00:00+00:00"))[0] is False
+
+    def test_local_only_instore_optin_without_shopify(self):
+        assert consent.decide(None, _local("opted_in", "2026-06-01T00:00:00+00:00", "in_store")) == (True, "opted_in_via_local")
+
+    def test_shopify_mirror_records_are_ignored(self):
+        # a stale mirror must not override live Shopify state
+        assert consent.decide(_shop("UNSUBSCRIBED", "2026-02-01T00:00:00Z"), _local("opted_in", "2026-06-01T00:00:00+00:00", "shopify_sms")) == (False, "opted_out_via_shopify")
+
+
+def _order_resp(customer):
+    return {"data": {"orders": {"nodes": [{"id": "gid://shopify/Order/1", "name": "#21", "phone": None, "customer": customer}]}}}
+
+
+_CUSTOMER = {"id": "gid://shopify/Customer/9", "firstName": "Esteban", "phone": "+528111111111",
+             "defaultAddress": None, "smsMarketingConsent": _shop("SUBSCRIBED")}
+
+
+class TestCheck:
+    @pytest.mark.asyncio
+    async def test_order_subscribed_is_sendable(self, redis):
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(_CUSTOMER))):
+            out = await consent.check(order="21")
+        assert out["sendable"] is True and out["phone"] == "528111111111" and out["first_name"] == "Esteban"
+
+    @pytest.mark.asyncio
+    async def test_whatsapp_baja_after_subscription_blocks(self, redis):
+        await optin.record_optout("528111111111", "whatsapp_keyword")   # now > 2026-01-10
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(_CUSTOMER))):
+            out = await consent.check(order="#21")
+        assert out["sendable"] is False and out["reason"] == "opted_out_via_local"
+
+    @pytest.mark.asyncio
+    async def test_order_not_found(self, redis):
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value={"data": {"orders": {"nodes": []}}})):
+            assert (await consent.check(order="999"))["reason"] == "order_not_found"
+
+    @pytest.mark.asyncio
+    async def test_customer_without_phone(self, redis):
+        c = {**_CUSTOMER, "phone": None}
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(c))):
+            assert (await consent.check(order="21"))["reason"] == "no_phone"
+
+    @pytest.mark.asyncio
+    async def test_guest_order_without_customer(self, redis):
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(None))):
+            assert (await consent.check(order="21"))["sendable"] is False
+
+    @pytest.mark.asyncio
+    async def test_requires_an_identifier(self, redis):
+        with pytest.raises(ValueError):
+            await consent.check()
+
+
+class TestWriteback:
+    def test_phone_variants(self):
+        assert writeback.phone_variants("5218111111111") == ["+528111111111", "+5218111111111"]
+        assert writeback.phone_variants("12125551234") == ["+12125551234"]
+
+    @pytest.mark.asyncio
+    async def test_unsubscribes_every_matching_customer_once(self, redis):
+        calls = []
+
+        async def fake_gql(q, v=None):
+            calls.append((q, v))
+            if "PromoFindCustomers" in q:
+                return {"data": {"customers": {"nodes": [{"id": "gid://shopify/Customer/9"}]}}}  # both variants return same id
+            return {"data": {"customerSmsMarketingConsentUpdate": {"userErrors": []}}}
+
+        with patch.object(writeback, "shopify_gql", fake_gql):
+            res = await writeback.unsubscribe_in_shopify("528111111111")
+        assert res == {"customers": 1, "updated": 1}
+        mut = [v for q, v in calls if "PromoSmsUnsubscribe" in q]
+        assert len(mut) == 1 and mut[0]["input"]["smsMarketingConsent"]["marketingState"] == "UNSUBSCRIBED"
+
+    @pytest.mark.asyncio
+    async def test_user_errors_raise(self, redis):
+        async def fake_gql(q, v=None):
+            if "PromoFindCustomers" in q:
+                return {"data": {"customers": {"nodes": [{"id": "gid://shopify/Customer/9"}]}}}
+            return {"data": {"customerSmsMarketingConsentUpdate": {"userErrors": [{"field": ["x"], "message": "no"}]}}}
+        with patch.object(writeback, "shopify_gql", fake_gql), pytest.raises(RuntimeError):
+            await writeback.unsubscribe_in_shopify("528111111111")
+
+    @pytest.mark.asyncio
+    async def test_optout_recorded_even_when_shopify_fails_and_is_queued(self, redis):
+        with patch.object(writeback, "unsubscribe_in_shopify", AsyncMock(side_effect=RuntimeError("ACCESS_DENIED"))):
+            res = await writeback.optout_with_writeback("5218111111111", "whatsapp_keyword")
+        assert res["shopify"] == "queued" and "ACCESS_DENIED" in res["error"]
+        assert await optin.get_status("528111111111") == "opted_out"
+        assert json.loads(redis.kv[writeback.PENDING_KEY][0])["phone"] == "528111111111"
+
+    @pytest.mark.asyncio
+    async def test_retry_drains_queue_on_success(self, redis):
+        redis.kv[writeback.PENDING_KEY] = [json.dumps({"phone": "528111111111", "at": "x"})]
+        with patch.object(writeback, "unsubscribe_in_shopify", AsyncMock(return_value={})):
+            out = await writeback.retry_pending()
+        assert out == {"retried_ok": 1, "failed": 0, "remaining": 0}
+
+    @pytest.mark.asyncio
+    async def test_retry_requeues_on_failure(self, redis):
+        redis.kv[writeback.PENDING_KEY] = [json.dumps({"phone": "528111111111", "at": "x"})]
+        with patch.object(writeback, "unsubscribe_in_shopify", AsyncMock(side_effect=RuntimeError("x"))):
+            out = await writeback.retry_pending()
+        assert out == {"retried_ok": 0, "failed": 1, "remaining": 1}
+
+
+app = FastAPI()
+app.include_router(admin.router)
+client = TestClient(app)
+
+
+class TestEndpoints:
+    def test_consent_endpoint(self, redis):
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(_CUSTOMER))):
+            out = client.get("/api/promo/consent", params={"order": "#21"}).json()
+        assert out["sendable"] is True
+
+    def test_consent_needs_identifier(self, redis):
+        assert client.get("/api/promo/consent").status_code == 422
+
+    def test_consent_shopify_error_is_502(self, redis):
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value={"errors": [{"message": "boom"}]})):
+            assert client.get("/api/promo/consent", params={"order": "21"}).status_code == 502
+
+    def test_admin_optout_writes_back(self, redis):
+        wb = AsyncMock(return_value={"shopify": "ok"})
+        with patch.object(admin.writeback, "optout_with_writeback", wb):
+            client.post("/api/promo/optins", json={"phones": ["8111111111"], "status": "opted_out", "source": "manual"})
+        wb.assert_awaited_once()
+
+    def test_retry_endpoint(self, redis):
+        assert client.post("/api/promo/optins/retry-writeback").json() == {"retried_ok": 0, "failed": 0, "remaining": 0}

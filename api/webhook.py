@@ -2485,6 +2485,10 @@ from .promo.router import router as _promo_router  # noqa: E402
 
 app.include_router(_promo_router)
 
+from .promo.admin import router as _promo_admin_router  # noqa: E402
+
+app.include_router(_promo_admin_router)
+
 
 @app.get("/api/health")
 async def health(check: str = "") -> JSONResponse:
