@@ -6,8 +6,10 @@ pull   : finds orders tagged "ocasion: cumpleaños|cumpleanos|aniversario" whose
          Safe to run as often as you like (idempotent). SENDS NOTHING.
 preview: same computation, stores nothing.
 
-Who gets scheduled: the order's CUSTOMER (the buyer) and only if they have their own phone on the
-customer profile. The shipping-address phone is the recipient's and is never used.
+Who gets scheduled: the order's CUSTOMER (the buyer). Their phone is taken, in order, from the
+customer profile, the order's contact phone, then the billing address. The shipping-address phone
+is the recipient's and is never used, and an order/billing phone that equals the shipping phone is
+rejected as probably the recipient's.
 
 Redis layout
   promo:sched:{order number}      JSON entry  {status: scheduled|sent|cancelled, ...}
@@ -35,7 +37,9 @@ query PromoScheduleOrders($q: String!, $cursor: String) {
   orders(first: 100, after: $cursor, query: $q, sortKey: CREATED_AT) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id name createdAt tags
+      id name createdAt tags phone
+      billingAddress { phone }
+      shippingAddress { phone }
       customAttributes { key value }
       customer { id firstName phone smsMarketingConsent { marketingState consentUpdatedAt } }
     }
@@ -53,6 +57,25 @@ def local_today() -> date:
         return datetime.now(ZoneInfo("America/Monterrey")).date()
     except Exception:
         return (datetime.now(timezone.utc) - timedelta(hours=6)).date()
+
+
+def pick_phone(o: dict) -> tuple[str, str]:
+    """(canonical phone, source) of the BUYER, or ("", reason) with reason no_phone|recipient_phone."""
+    c = o.get("customer") or {}
+    ship = optin.normalize_phone((o.get("shippingAddress") or {}).get("phone") or "")
+    candidates = (("customer", c.get("phone"), False),
+                  ("order", o.get("phone"), True),
+                  ("billing", (o.get("billingAddress") or {}).get("phone"), True))
+    saw_recipient = False
+    for source, raw, check_recipient in candidates:
+        p = optin.normalize_phone(raw or "")
+        if len(p) < 11:
+            continue
+        if check_recipient and ship and p == ship:
+            saw_recipient = True   # the fallback phone is the delivery contact, not the buyer
+            continue
+        return p, source
+    return "", ("recipient_phone" if saw_recipient else "no_phone")
 
 
 def _marker_keys(e: dict) -> list[str]:
@@ -109,7 +132,7 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
     orders, truncated = await _fetch(_search_query(created_from, created_to, scan), max_pages)
 
     counts = {k: 0 for k in ("scheduled", "outside_window", "no_customer", "no_phone",
-                             "no_name", "opted_out", "duplicate_customer")}
+                             "recipient_phone", "no_name", "opted_out", "duplicate_customer")}
     other: dict[str, int] = {}
     candidates: list[dict] = []
 
@@ -132,9 +155,9 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         if not c:
             counts["no_customer"] += 1
             continue
-        phone = optin.normalize_phone(c.get("phone") or "")
-        if len(phone) < 11:
-            counts["no_phone"] += 1
+        phone, phone_source = pick_phone(o)
+        if not phone:
+            counts[phone_source] += 1
             continue
         name = occasions.clean_first_name(c.get("firstName"))
         if not name:
@@ -147,7 +170,7 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
             continue
         candidates.append({
             "order": o["name"], "customer_id": c["id"], "first_name": name, "phone": phone,
-            "occasion": occasion, "delivery_date": dd.isoformat(), "delivery_date_source": dd_src,
+            "occasion": occasion, "phone_source": phone_source, "delivery_date": dd.isoformat(), "delivery_date_source": dd_src,
             "send_date": sd.isoformat(), "status": "scheduled",
         })
 

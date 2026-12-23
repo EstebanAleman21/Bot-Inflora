@@ -57,8 +57,10 @@ class TestOccasions:
 
 
 def order(num, tags, date_attr="2026-01-03", phone="+525500005551", name="Test", cid=1, created="2026-01-02T22:49:54Z",
-          shop=None, customer=True):
+          shop=None, customer=True, order_phone=None, billing=None, shipping=None):
     return {"id": f"gid://shopify/Order/{num}", "name": f"#{num}", "createdAt": created, "tags": tags,
+            "phone": order_phone, "billingAddress": {"phone": billing} if billing else None,
+            "shippingAddress": {"phone": shipping} if shipping else None,
             "customAttributes": [{"key": "DATE", "value": date_attr}] if date_attr else [],
             "customer": {"id": f"gid://shopify/Customer/{cid}", "firstName": name, "phone": phone,
                          "smsMarketingConsent": shop} if customer else None}
@@ -105,6 +107,30 @@ class TestBuild:
         with gql([n]):
             r = await schedule.build(today=TODAY)
         assert r["counts"]["no_phone"] == 1 and r["entries"] == []
+
+    @pytest.mark.asyncio
+    async def test_phone_fallback_order_then_billing_and_source_recorded(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
+                 order(3, ["ocasion: cumpleaños"], phone="+525500003333", order_phone="+525500001112", cid=3)]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert {e["order"]: e["phone_source"] for e in r["entries"]} == {"#1": "order", "#2": "billing", "#3": "customer"}
+        assert {e["order"]: e["phone"] for e in r["entries"]}["#3"] == "525500003333"   # customer phone wins
+
+    @pytest.mark.asyncio
+    async def test_fallback_phone_equal_to_shipping_phone_is_rejected_as_recipient(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="5500004444", shipping="+52 55 0000 4444", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, shipping="+525500005555", cid=2)]   # only a recipient phone
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"] == [] and r["counts"]["recipient_phone"] == 1 and r["counts"]["no_phone"] == 1
+
+    @pytest.mark.asyncio
+    async def test_buyer_ordering_for_themselves_keeps_customer_phone(self, redis):
+        with gql([order(1, ["ocasion: cumpleaños"], phone="+525500006666", shipping="+525500006666")]):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"][0]["phone_source"] == "customer"
 
     @pytest.mark.asyncio
     async def test_skips_no_customer_no_name_and_window(self, redis):
