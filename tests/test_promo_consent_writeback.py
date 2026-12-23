@@ -250,3 +250,27 @@ class TestListCustomers:
     def test_bad_sort_rejected(self, redis, monkeypatch):
         monkeypatch.setenv("PROMO_API_KEY", "k")
         assert client.get("/api/promo/customers?sort=x", headers={"X-API-Key": "k"}).status_code == 422
+
+
+class TestOrderLookup:
+    # Fictional data only (555 phone, made-up name/order) -- never paste real customers here.
+    _NODE = {"id": "gid://shopify/Order/1", "name": "#1001", "createdAt": "2026-01-01T10:00:00Z",
+             "tags": ["Entrega: 2026-01-02", "ocasion: aniversario"], "note": None,
+             "customAttributes": [{"key": "Mensaje de tarjeta", "value": "Feliz aniversario"}],
+             "lineItems": {"nodes": [{"title": "Rosas", "quantity": 1}]},
+             "customer": {"id": "gid://shopify/Customer/1", "firstName": "Test", "phone": "+525500005555",
+                          "smsMarketingConsent": None}}
+
+    def test_returns_tags_and_masks_phone(self, redis):
+        with patch("api.promo.order_lookup.shopify_gql", AsyncMock(return_value={"data": {"orders": {"nodes": [self._NODE]}}})) as g:
+            out = client.get("/api/promo/order", params={"order": "1001"}).json()
+        assert g.await_args.args[1] == {"q": "name:#1001"}
+        assert out["tags"] == ["Entrega: 2026-01-02", "ocasion: aniversario"]
+        assert out["attributes"] == {"Mensaje de tarjeta": "Feliz aniversario"}
+        assert out["customer"]["phone_last4"] == "…5555" and "525500005555" not in str(out)
+
+    def test_404_and_502(self, redis):
+        with patch("api.promo.order_lookup.shopify_gql", AsyncMock(return_value={"data": {"orders": {"nodes": []}}})):
+            assert client.get("/api/promo/order", params={"order": "1"}).status_code == 404
+        with patch("api.promo.order_lookup.shopify_gql", AsyncMock(return_value={"errors": [{"message": "x"}]})):
+            assert client.get("/api/promo/order", params={"order": "1"}).status_code == 502
