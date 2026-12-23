@@ -14,7 +14,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from ..common.whatsapp import send_text
-from . import optin
+from . import optin, writeback
 from .config import PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN
 
 log = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ async def _reply(phone: str, body: str) -> None:
 async def handle_inbound(phone: str, text: str) -> None:
     kind = optin.parse_keyword(text)
     if kind == "optout":
-        await optin.record_optout(phone, "whatsapp_keyword")
+        await writeback.optout_with_writeback(phone, "whatsapp_keyword")
         await _reply(phone, MSG_OPTED_OUT)
     elif kind == "optin":
         await optin.record_optin(phone, "whatsapp_keyword")

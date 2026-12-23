@@ -5,6 +5,8 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   GET  /api/promo/optins                 Counts, plus the most recently changed records
   POST /api/promo/optins                 Record consent for phones you already have consent for
   POST /api/promo/optins/sync-shopify    Import Shopify SMS consent (dry_run=true by default)
+  GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
+  POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..common.redis_client import get_redis
-from . import optin, shopify_sync
+from . import consent, optin, shopify_sync, writeback
 
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
@@ -61,8 +63,10 @@ async def set_optins(body: ConsentBatch, x_api_key: str | None = Header(default=
         if len(optin.normalize_phone(raw)) < 11:
             invalid.append(raw)
             continue
-        fn = optin.record_optin if body.status == "opted_in" else optin.record_optout
-        await fn(raw, body.source)
+        if body.status == "opted_in":
+            await optin.record_optin(raw, body.source)
+        else:  # opt-outs are mirrored to Shopify like a WhatsApp BAJA
+            await writeback.optout_with_writeback(raw, body.source)
         done += 1
     return {"recorded": done, "invalid": invalid}
 
@@ -75,3 +79,22 @@ async def sync_shopify(dry_run: bool = True, max_pages: int = Query(20, ge=1, le
         return await shopify_sync.sync_consent(max_pages=max_pages, dry_run=dry_run)
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/consent")
+async def check_consent(order: str | None = None, customer_id: str | None = None,
+                        phone: str | None = None,
+                        x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    if not (order or customer_id or phone):
+        raise HTTPException(status_code=422, detail="Pass order, customer_id or phone")
+    try:
+        return await consent.check(order=order, customer_id=customer_id, phone=phone)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.post("/optins/retry-writeback")
+async def retry_writeback(x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    return await writeback.retry_pending()

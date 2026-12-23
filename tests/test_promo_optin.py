@@ -24,6 +24,16 @@ class FakeRedis:
     async def zadd(self, k, m):
         self.z.setdefault(k, {}).update(m)
 
+    async def rpush(self, k, v):
+        self.kv.setdefault(k, []).append(v)
+
+    async def lpop(self, k):
+        lst = self.kv.get(k) or []
+        return lst.pop(0) if lst else None
+
+    async def llen(self, k):
+        return len(self.kv.get(k) or [])
+
     async def zrange(self, k, a, b):
         return [m for m, _ in sorted(self.z.get(k, {}).items(), key=lambda kv: kv[1])]
 
@@ -31,7 +41,9 @@ class FakeRedis:
 @pytest.fixture
 def redis():
     r = FakeRedis()
-    with patch("api.promo.optin.get_redis", return_value=r):
+    with patch("api.promo.optin.get_redis", return_value=r), \
+         patch("api.promo.writeback.get_redis", return_value=r), \
+         patch("api.promo.writeback.unsubscribe_in_shopify", AsyncMock(return_value={"customers": 0, "updated": 0})):
         yield r
 
 

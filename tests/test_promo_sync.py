@@ -25,7 +25,9 @@ def _page(nodes, has_next=False, cursor=None):
 @pytest.fixture
 def redis():
     r = FakeRedis()
-    with patch("api.promo.optin.get_redis", return_value=r), patch("api.promo.admin.get_redis", return_value=r):
+    with patch("api.promo.optin.get_redis", return_value=r), patch("api.promo.admin.get_redis", return_value=r), \
+         patch("api.promo.writeback.get_redis", return_value=r), \
+         patch("api.promo.writeback.unsubscribe_in_shopify", AsyncMock(return_value={"customers": 0, "updated": 0})):
         yield r
 
 
