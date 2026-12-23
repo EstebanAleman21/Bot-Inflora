@@ -18,8 +18,11 @@ A claim key stops two overlapping runs from sending the same reminder twice.
 Templates, per occasion (Meta template names, comma-separated, rotated by order number so retries use the same one):
   PROMO_TEMPLATES_CUMPLEANOS=cumple_1,cumple_2        PROMO_TEMPLATES_ANIVERSARIO=aniv_1,aniv_2
   Each template gets the buyer's first name as {{1}}. Append ":novar" for a template with no variable (cumple_6:novar).
-  Templates with an IMAGE header need a public https image link: PROMO_HEADER_IMAGE_URL (all occasions) or
-  PROMO_HEADER_IMAGE_CUMPLEANOS / PROMO_HEADER_IMAGE_ANIVERSARIO (override). Append ":noimg" to a template without one.
+  Templates with an IMAGE header need a public https image link. Looked up in this order, first one set wins:
+    PROMO_IMAGE_<TEMPLATE NAME IN CAPITALS>   one image per template, e.g. PROMO_IMAGE_RECORDATORIO_CUMPLEANOS_V1
+    PROMO_HEADER_IMAGE_CUMPLEANOS / _ANIVERSARIO   one image per occasion
+    PROMO_HEADER_IMAGE_URL                     one image for everything
+  Append ":noimg" to a template name that has no image header.
   PROMO_TEMPLATE_LANG (default es_MX), PROMO_DAILY_CAP (default 50), PROMO_MAX_LATE_DAYS (default 2).
 """
 from __future__ import annotations
@@ -101,10 +104,19 @@ class Tpl(NamedTuple):
     image: bool          # send the header image (when a link is configured)
 
 
-def header_image_url(occasion: str) -> str | None:
-    url = (os.getenv(f"PROMO_HEADER_IMAGE_{occasion.upper()}", "").strip()
-           or os.getenv("PROMO_HEADER_IMAGE_URL", "").strip())
+def _https(url: str) -> str | None:
+    url = (url or "").strip()
     return url if url.lower().startswith("https://") else None
+
+
+def header_image_url(occasion: str, template: str | None = None) -> str | None:
+    """The image link for a template: its own variable, else its occasion's, else the shared one."""
+    if template:
+        found = _https(os.getenv("PROMO_IMAGE_" + re.sub(r"\W", "_", template).upper(), ""))
+        if found:
+            return found
+    return _https(os.getenv(f"PROMO_HEADER_IMAGE_{occasion.upper()}", "")) \
+        or _https(os.getenv("PROMO_HEADER_IMAGE_URL", ""))
 
 
 def templates_for(occasion: str) -> list[Tpl]:
@@ -236,7 +248,7 @@ async def run(*, dry_run: bool = False, include_upcoming: bool | None = None, li
             continue
         try:
             resp = await send_template(target, name, language(), [e["first_name"]] if tpl.takes_name else None,
-                                       header_image_url=header_image_url(e["occasion"]) if tpl.image else None,
+                                       header_image_url=header_image_url(e["occasion"], tpl.name) if tpl.image else None,
                                        url=PROMO_WA_API_URL, token=PROMO_WA_TOKEN)
             wamid = ((resp or {}).get("messages") or [{}])[0].get("id")
         except Exception as exc:
@@ -282,9 +294,11 @@ async def status(today: date | None = None) -> dict[str, Any]:
     for o, names in tpls.items():
         if not names:
             warnings.append(f"no templates configured for {o} (PROMO_TEMPLATES_{o.upper()})")
-        elif not header_image_url(o) and any(t.image for t in templates_for(o)):
-            warnings.append(f"no https header image for {o} (PROMO_HEADER_IMAGE_URL): a template with an image header "
-                            f"will be rejected by Meta; add :noimg to templates without one")
+        for t in templates_for(o):
+            if t.image and not header_image_url(o, t.name):
+                warnings.append(f"no https header image for template {t.name} (set PROMO_IMAGE_"
+                                f"{re.sub(r'\\W', '_', t.name).upper()}): Meta rejects a template with an image "
+                                f"header that is sent without one; add :noimg if it has none")
     if bad:
         warnings.append(f"{bad} entr{'y' if bad == 1 else 'ies'} in PROMO_TEST_PHONES unusable (need country code + number)")
     if mode == "dry_run":
@@ -294,7 +308,8 @@ async def status(today: date | None = None) -> dict[str, Any]:
     return {"mode": mode, "live": live_enabled(), "test_phones_last4": [_l4(p) for p in testers],
             "daily_cap": daily_cap(), "sent_today": await _sent_today(redis, mode, today),
             "max_late_days": max_late_days(), "language": language(), "templates": tpls,
-            "header_image_set": {o: bool(header_image_url(o)) for o in OCCASIONS}, "warnings": warnings}
+            "header_image_set": {t.name: bool(header_image_url(o, t.name)) for o in OCCASIONS for t in templates_for(o) if t.image},
+            "warnings": warnings}
 
 
 async def read_log(day: date | None = None) -> list[dict]:
