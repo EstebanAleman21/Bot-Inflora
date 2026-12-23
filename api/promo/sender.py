@@ -18,6 +18,14 @@ A claim key stops two overlapping runs from sending the same reminder twice.
 Templates, per occasion (Meta template names, comma-separated, rotated by order number so retries use the same one):
   PROMO_TEMPLATES_CUMPLEANOS=cumple_1,cumple_2        PROMO_TEMPLATES_ANIVERSARIO=aniv_1,aniv_2
   Each template gets the buyer's first name as {{1}}. Append ":novar" for a template with no variable (cumple_6:novar).
+  Templates with an IMAGE header need a public https image link. Looked up in this order, first one set wins:
+    PROMO_IMAGE_<TEMPLATE NAME IN CAPITALS>   an explicit link for one template (override)
+    PROMO_IMAGE_BASE_URL                       base link + template name + extension, e.g.
+                                               https://bot-inflora.vercel.app/promo/ -> .../promo/<template>.jpg
+                                               (extension from PROMO_IMAGE_EXT, default jpg)
+    PROMO_HEADER_IMAGE_CUMPLEANOS / _ANIVERSARIO   one image per occasion
+    PROMO_HEADER_IMAGE_URL                     one image for everything
+  Append ":noimg" to a template name that has no image header.
   PROMO_TEMPLATE_LANG (default es_MX), PROMO_DAILY_CAP (default 50), PROMO_MAX_LATE_DAYS (default 2).
 """
 from __future__ import annotations
@@ -28,7 +36,7 @@ import logging
 import os
 import re
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -93,19 +101,44 @@ def language() -> str:
     return os.getenv("PROMO_TEMPLATE_LANG", "").strip() or "es_MX"
 
 
-def templates_for(occasion: str) -> list[tuple[str, bool]]:
-    """[(template name, takes the first-name variable)] configured for the occasion."""
-    out: list[tuple[str, bool]] = []
+class Tpl(NamedTuple):
+    name: str
+    takes_name: bool     # the buyer's first name fills {{1}}
+    image: bool          # send the header image (when a link is configured)
+
+
+def _https(url: str) -> str | None:
+    url = (url or "").strip()
+    return url if url.lower().startswith("https://") else None
+
+
+def header_image_url(occasion: str, template: str | None = None) -> str | None:
+    """The image link for a template: explicit variable, base link + name, its occasion's, else the shared one."""
+    if template:
+        found = _https(os.getenv("PROMO_IMAGE_" + re.sub(r"\W", "_", template).upper(), ""))
+        if found:
+            return found
+        base = _https(os.getenv("PROMO_IMAGE_BASE_URL", ""))
+        if base:
+            ext = os.getenv("PROMO_IMAGE_EXT", "").strip().lstrip(".").lower() or "jpg"
+            return f"{base.rstrip('/')}/{template}.{ext}"
+    return _https(os.getenv(f"PROMO_HEADER_IMAGE_{occasion.upper()}", "")) \
+        or _https(os.getenv("PROMO_HEADER_IMAGE_URL", ""))
+
+
+def templates_for(occasion: str) -> list[Tpl]:
+    """Templates configured for the occasion. Flags after the name: ":novar", ":noimg" (any order)."""
+    out: list[Tpl] = []
     for part in os.getenv(f"PROMO_TEMPLATES_{occasion.upper()}", "").split(","):
-        part = part.strip()
-        if not part:
+        name, *flags = [x.strip() for x in part.split(":")]
+        if not name:
             continue
-        name, _, flag = part.partition(":")
-        out.append((name.strip(), flag.strip().lower() != "novar"))
+        flags = {f.lower() for f in flags}
+        out.append(Tpl(name, "novar" not in flags, "noimg" not in flags))
     return out
 
 
-def choose_template(order: str, occasion: str) -> tuple[str, bool] | None:
+def choose_template(order: str, occasion: str) -> Tpl | None:
     """Stable pick (same order -> same template on every retry and in test and live)."""
     options = templates_for(occasion)
     if not options:
@@ -210,7 +243,7 @@ async def run(*, dry_run: bool = False, include_upcoming: bool | None = None, li
                 await redis.set(schedule.ENTRY + order, json.dumps(e))
             continue
 
-        name, takes_name = tpl
+        name = tpl.name
         target = e["phone"] if mode != "test" else testers[len(results)]
         row = {"order": e["order"], "occasion": e["occasion"], "template": name,
                "to_last4": _l4(target), "mode": mode}
@@ -221,7 +254,8 @@ async def run(*, dry_run: bool = False, include_upcoming: bool | None = None, li
             skip("already_claimed")
             continue
         try:
-            resp = await send_template(target, name, language(), [e["first_name"]] if takes_name else None,
+            resp = await send_template(target, name, language(), [e["first_name"]] if tpl.takes_name else None,
+                                       header_image_url=header_image_url(e["occasion"], tpl.name) if tpl.image else None,
                                        url=PROMO_WA_API_URL, token=PROMO_WA_TOKEN)
             wamid = ((resp or {}).get("messages") or [{}])[0].get("id")
         except Exception as exc:
@@ -262,10 +296,16 @@ async def status(today: date | None = None) -> dict[str, Any]:
     mode = current_mode()
     testers, bad = test_phones()
     warnings: list[str] = []
-    tpls = {o: [n + ("" if v else ":novar") for n, v in templates_for(o)] for o in OCCASIONS}
+    tpls = {o: [t.name + ("" if t.takes_name else ":novar") + ("" if t.image else ":noimg")
+                for t in templates_for(o)] for o in OCCASIONS}
     for o, names in tpls.items():
         if not names:
             warnings.append(f"no templates configured for {o} (PROMO_TEMPLATES_{o.upper()})")
+        for t in templates_for(o):
+            if t.image and not header_image_url(o, t.name):
+                warnings.append(f"no https header image for template {t.name} (set PROMO_IMAGE_"
+                                f"{re.sub(r'\\W', '_', t.name).upper()} or PROMO_IMAGE_BASE_URL): Meta rejects a template with an image "
+                                f"header that is sent without one; add :noimg if it has none")
     if bad:
         warnings.append(f"{bad} entr{'y' if bad == 1 else 'ies'} in PROMO_TEST_PHONES unusable (need country code + number)")
     if mode == "dry_run":
@@ -274,7 +314,9 @@ async def status(today: date | None = None) -> dict[str, Any]:
         warnings.append("PROMO_TEST_PHONES is ignored while PROMO_SENDING_ENABLED is on")
     return {"mode": mode, "live": live_enabled(), "test_phones_last4": [_l4(p) for p in testers],
             "daily_cap": daily_cap(), "sent_today": await _sent_today(redis, mode, today),
-            "max_late_days": max_late_days(), "language": language(), "templates": tpls, "warnings": warnings}
+            "max_late_days": max_late_days(), "language": language(), "templates": tpls,
+            "header_image_set": {t.name: bool(header_image_url(o, t.name)) for o in OCCASIONS for t in templates_for(o) if t.image},
+            "warnings": warnings}
 
 
 async def read_log(day: date | None = None) -> list[dict]:

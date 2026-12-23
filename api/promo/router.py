@@ -9,9 +9,11 @@ Always returns 200 so Meta does not retry.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 
 from fastapi import APIRouter, Request, Response
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from ..common.whatsapp import send_text
 from . import optin, writeback
@@ -19,6 +21,13 @@ from .config import PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/promo", tags=["promo"])
+public_router = APIRouter(tags=["promo-public"])
+
+# Template header images: public/promo/<template name>.jpg, so PROMO_IMAGE_BASE_URL=https://<domain>/promo/ works.
+# Vercel serves public/ itself; this route is the fallback if it does not. Meta fetches these without logging in.
+PROMO_IMAGE_DIR = Path(__file__).resolve().parents[2] / "public" / "promo"
+_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+_IMAGE_NAME = re.compile(r"^[A-Za-z0-9_-]+\.(jpg|jpeg|png)$", re.IGNORECASE)
 
 MSG_OPTED_OUT = "Listo, ya no recibirás promociones de INFLORA. Escribe *ALTA* si quieres volver a recibirlas."
 MSG_OPTED_IN = "¡Gracias! Te enviaremos promociones de INFLORA. Escribe *BAJA* en cualquier momento para dejar de recibirlas."
@@ -65,3 +74,14 @@ async def receive(request: Request) -> JSONResponse:
     except Exception:
         log.exception("Unhandled error in promo webhook")
     return JSONResponse({"status": "ok"})
+
+
+@public_router.get("/promo/{filename}")
+async def promo_image(filename: str) -> Response:
+    if not _IMAGE_NAME.match(filename):
+        return Response(status_code=404)
+    path = PROMO_IMAGE_DIR / filename
+    if not path.is_file():
+        return Response(status_code=404)
+    return FileResponse(path, media_type=_IMAGE_TYPES[path.suffix.lower()],
+                        headers={"Cache-Control": "public, max-age=3600"})

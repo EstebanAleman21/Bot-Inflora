@@ -34,12 +34,22 @@ async def send_text(to: str, body: str, *, url: str | None = None, token: str | 
 
 
 async def send_template(to: str, name: str, language: str, body_params: list[str] | None = None,
-                        *, url: str | None = None, token: str | None = None) -> dict:
-    """Send an approved message template. body_params fill {{1}}, {{2}}... in order. Returns Meta's response."""
+                        *, header_image_url: str | None = None,
+                        url: str | None = None, token: str | None = None) -> dict:
+    """Send an approved message template. body_params fill {{1}}, {{2}}... in order.
+
+    header_image_url: public https link to the image, for templates created with an IMAGE header
+    (Meta rejects the send with error 132012 if the template has an image header and none is given).
+    Returns Meta's response.
+    """
     template: dict = {"name": name, "language": {"code": language}}
+    components: list[dict] = []
+    if header_image_url:
+        components.append({"type": "header", "parameters": [{"type": "image", "image": {"link": header_image_url}}]})
     if body_params:
-        template["components"] = [{"type": "body",
-                                   "parameters": [{"type": "text", "text": p} for p in body_params]}]
+        components.append({"type": "body", "parameters": [{"type": "text", "text": p} for p in body_params]})
+    if components:
+        template["components"] = components
     return await _wa_post({
         "messaging_product": "whatsapp",
         "to": to,
