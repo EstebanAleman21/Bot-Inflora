@@ -146,6 +146,9 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
                              "no_phone_but_fallback_would_find_one")}
     other: dict[str, int] = {}
     candidates: list[dict] = []
+    # Order numbers behind the phone counts, so they can be opened in the Shopify admin.
+    phone_orders: dict[str, list[str]] = {"recipient_phone": [], "no_phone": [],
+                                          "no_phone_but_fallback_would_find_one": []}
 
     for o in orders:
         occasion, unknown = occasions.classify_tags(o["tags"])
@@ -169,8 +172,10 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         phone, phone_source = pick_phone(o)
         if not phone:
             counts[phone_source] += 1
+            phone_orders[phone_source].append(o["name"])
             if not phone_fallback_enabled() and pick_phone(o, fallback=True)[0]:
                 counts["no_phone_but_fallback_would_find_one"] += 1   # informational
+                phone_orders["no_phone_but_fallback_would_find_one"].append(o["name"])
             continue
         name = occasions.clean_first_name(c.get("firstName"))
         if not name:
@@ -202,8 +207,14 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         entries.append(e)
     counts["scheduled"] = len(entries)
     entries.sort(key=lambda e: (e["send_date"], e["order"]))
+    for src in ("customer", "order", "billing"):
+        counts[f"phone_from_{src}"] = sum(e["phone_source"] == src for e in entries)
+    order_lists = {"phone_from_order": [e["order"] for e in entries if e["phone_source"] == "order"],
+                   "phone_from_billing": [e["order"] for e in entries if e["phone_source"] == "billing"],
+                   **phone_orders}
     return {"today": today.isoformat(), "days": days, "scan": scan, "scanned_orders": len(orders),
-            "truncated": truncated, "counts": counts, "other_occasions": other, "entries": entries}
+            "truncated": truncated, "counts": counts, "orders": order_lists,
+            "other_occasions": other, "entries": entries}
 
 
 def _public(e: dict) -> dict:
@@ -328,6 +339,15 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
         "nocust_billing_is_recipient", "nocust_order_equals_billing",
         "nocust_no_fallback_phone_at_all")}
     sample: list[dict] = []
+    cats: dict[str, list[str]] = {k: [] for k in (
+        "order_phone_is_recipient", "order_phone_is_neither", "billing_phone_is_recipient",
+        "no_customer_phone_order_phone_is_recipient", "no_customer_phone_order_phone_present",
+        "no_customer_phone_and_nothing_to_fall_back_on")}
+
+    def note(cat: str, name: str) -> None:
+        if len(cats[cat]) < limit:
+            cats[cat].append(name)
+
     for o in orders:
         if occasion_only:
             occ, _ = occasions.classify_tags(o["tags"])
@@ -350,6 +370,12 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
             st["buyer_and_recipient_phones_differ"] += 1
             _rel(st, "order", n["order"], n["customer"], n["shipping"])
             _rel(st, "billing", n["billing"], n["customer"], n["shipping"])
+            if n["order"] and n["order"] == n["shipping"]:
+                note("order_phone_is_recipient", o["name"])
+            elif n["order"] and n["order"] != n["customer"]:
+                note("order_phone_is_neither", o["name"])
+            if n["billing"] and n["billing"] == n["shipping"]:
+                note("billing_phone_is_recipient", o["name"])
         if not n["customer"]:
             st["no_customer_phone"] += 1
             st["nocust_order_present"] += bool(n["order"])
@@ -358,10 +384,17 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
             st["nocust_billing_is_recipient"] += bool(n["billing"] and n["billing"] == n["shipping"])
             st["nocust_order_equals_billing"] += bool(n["order"] and n["order"] == n["billing"])
             st["nocust_no_fallback_phone_at_all"] += not (n["order"] or n["billing"])
+            if n["order"] and n["order"] == n["shipping"]:
+                note("no_customer_phone_order_phone_is_recipient", o["name"])
+            elif n["order"]:
+                note("no_customer_phone_order_phone_present", o["name"])
+            if not (n["order"] or n["billing"]):
+                note("no_customer_phone_and_nothing_to_fall_back_on", o["name"])
         if len(sample) < limit:
             chosen, source = pick_phone(o, fallback=True)
             sample.append({"order": o["name"], "phones_last4": {k: _l4(v) for k, v in raw.items()},
                            "fallback_would_pick": {"source": source, "last4": chosen[-4:]} if chosen
                            else {"source": None, "reason": source}})
     return {"scope": month or f"next {days} days of reminders", "truncated": truncated,
-            "orders_scanned": len(orders), "stats": st, "sample": sample}
+            "orders_scanned": len(orders), "stats": st,
+            "orders": cats, "sample": sample}

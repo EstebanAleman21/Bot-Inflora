@@ -137,6 +137,27 @@ class TestBuild:
         assert r["counts"]["no_phone_but_fallback_would_find_one"] == 1
 
     @pytest.mark.asyncio
+    async def test_preview_lists_the_order_numbers_behind_each_phone_outcome(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
+                 order(3, ["ocasion: cumpleaños"], phone="+525500003333", cid=3),
+                 order(4, ["ocasion: cumpleaños"], phone=None, order_phone="5500004444", shipping="+525500004444", cid=4),
+                 order(5, ["ocasion: cumpleaños"], phone=None, cid=5)]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert r["orders"] == {"phone_from_order": ["#1"], "phone_from_billing": ["#2"],
+                               "recipient_phone": ["#4"], "no_phone": ["#5"],
+                               "no_phone_but_fallback_would_find_one": []}
+        assert (r["counts"]["phone_from_customer"], r["counts"]["phone_from_order"], r["counts"]["phone_from_billing"]) == (1, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_recoverable_orders_listed_when_fallback_is_off(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_PHONE_FALLBACK", "off")
+        with gql([order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111")]):
+            r = await schedule.build(today=TODAY)
+        assert r["orders"]["no_phone_but_fallback_would_find_one"] == ["#1"]
+
+    @pytest.mark.asyncio
     async def test_buyer_ordering_for_themselves_keeps_customer_phone(self, redis):
         with gql([order(1, ["ocasion: cumpleaños"], phone="+525500006666", shipping="+525500006666")]):
             r = await schedule.build(today=TODAY)
@@ -340,6 +361,9 @@ class TestPhoneAudit:
         assert st["no_customer_phone"] == 2 and st["nocust_order_present"] == 1
         assert st["nocust_order_is_recipient"] == 0 and st["nocust_no_fallback_phone_at_all"] == 1
         assert "5500000001" not in str(out["sample"][0]["phones_last4"])   # last 4 only
+        assert out["orders"]["order_phone_is_recipient"] == ["#3"]
+        assert out["orders"]["no_customer_phone_order_phone_present"] == ["#4"]
+        assert out["orders"]["no_customer_phone_and_nothing_to_fall_back_on"] == ["#5"]
 
     @pytest.mark.asyncio
     async def test_stats_and_sample_show_last4_only(self, redis, monkeypatch):
