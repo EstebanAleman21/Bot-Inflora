@@ -179,3 +179,40 @@ class TestEndpoints:
 
     def test_retry_endpoint(self, redis):
         assert client.post("/api/promo/optins/retry-writeback").json() == {"retried_ok": 0, "failed": 0, "remaining": 0}
+
+
+def _node(i, state="SUBSCRIBED", phone="+528111111111", orders=1):
+    return {"id": f"gid://shopify/Customer/{i}", "firstName": "Ana", "lastName": "Lopez", "phone": phone,
+            "createdAt": "2026-01-01T00:00:00Z", "numberOfOrders": "3",
+            "amountSpent": {"amount": "1500.0", "currencyCode": "MXN"}, "defaultAddress": None,
+            "smsMarketingConsent": _shop(state) if state else None,
+            "orders": {"nodes": [{"name": "#21", "tags": ["aniversario"]}] if orders else []}}
+
+
+class TestListCustomers:
+    @pytest.mark.asyncio
+    async def test_shapes_rows_and_flags_sendable(self, redis):
+        resp = {"data": {"customers": {"nodes": [_node(1), _node(2, None, "+528122222222", 0), _node(3, "SUBSCRIBED", None)]}}}
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=resp)) as g:
+            rows = await consent.list_customers(limit=3, sort="top")
+        assert g.await_args.args[1] == {"first": 3, "sortKey": "TOTAL_SPENT"}
+        assert rows[0]["sendable"] is True and rows[0]["last_order"] == "#21" and rows[0]["last_order_tags"] == ["aniversario"]
+        assert rows[1]["sendable"] is False and rows[1]["last_order"] is None
+        assert rows[2]["reason"] == "no_phone" and rows[2]["sendable"] is False
+
+    def test_endpoint_refuses_without_api_key_configured(self, redis, monkeypatch):
+        monkeypatch.delenv("PROMO_API_KEY", raising=False)
+        monkeypatch.delenv("ORDERS_API_KEY", raising=False)
+        assert client.get("/api/promo/customers").status_code == 503
+
+    def test_endpoint_with_key(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_API_KEY", "k")
+        resp = {"data": {"customers": {"nodes": [_node(1)]}}}
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=resp)):
+            assert client.get("/api/promo/customers").status_code == 401
+            out = client.get("/api/promo/customers?sort=recent", headers={"X-API-Key": "k"}).json()
+        assert out["count"] == 1 and out["customers"][0]["name"] == "Ana Lopez"
+
+    def test_bad_sort_rejected(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_API_KEY", "k")
+        assert client.get("/api/promo/customers?sort=x", headers={"X-API-Key": "k"}).status_code == 422

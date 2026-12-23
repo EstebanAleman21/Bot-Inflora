@@ -5,6 +5,7 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   GET  /api/promo/optins                 Counts, plus the most recently changed records
   POST /api/promo/optins                 Record consent for phones you already have consent for
   POST /api/promo/optins/sync-shopify    Import Shopify SMS consent (dry_run=true by default)
+  GET  /api/promo/customers              Pick test data: ?limit=50&sort=recent|top (needs an API key set)
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
   POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
 """
@@ -98,3 +99,19 @@ async def check_consent(order: str | None = None, customer_id: str | None = None
 async def retry_writeback(x_api_key: str | None = Header(default=None)) -> dict:
     _require_key(x_api_key)
     return await writeback.retry_pending()
+
+
+@router.get("/customers")
+async def list_customers(limit: int = Query(50, ge=1, le=100),
+                         sort: Literal["recent", "top"] = "recent",
+                         x_api_key: str | None = Header(default=None)) -> dict:
+    """Returns customer names and phones, so unlike the other endpoints it refuses to run
+    unless an API key is configured (PROMO_API_KEY or ORDERS_API_KEY)."""
+    if not (os.getenv("PROMO_API_KEY") or os.getenv("ORDERS_API_KEY")):
+        raise HTTPException(status_code=503, detail="Set PROMO_API_KEY before listing customers")
+    _require_key(x_api_key)
+    try:
+        customers = await consent.list_customers(limit=limit, sort=sort)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"count": len(customers), "sort": sort, "customers": customers}
