@@ -9,7 +9,7 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   GET  /api/promo/schedule/preview       Reminders due in the next N days (stores nothing)
   POST /api/promo/schedule/pull          Same, and stores them as "scheduled" (sends nothing)
   GET  /api/promo/schedule               Stored reminders: ?status=scheduled|sent|cancelled
-  POST /api/promo/schedule/cancel        ?order=%2314160
+  POST /api/promo/schedule/cancel        ?order=%231001
   GET  /api/promo/cron/pull              For Vercel Cron: Authorization: Bearer $CRON_SECRET
   GET  /api/promo/order                  Inspect one order's tags/attributes/items: ?order=%231001
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
