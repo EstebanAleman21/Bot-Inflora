@@ -16,6 +16,7 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   GET  /api/promo/send/status            Mode, test numbers (last 4), cap, templates, warnings
   POST /api/promo/send/run               Run the send job now: ?dry_run=true|false&include_upcoming&limit&repeat_test
   GET  /api/promo/send/log               Send attempts for a day: ?day=2026-12-23
+  GET  /api/promo/send/statuses          Did Meta deliver them? delivered/failed + error: ?day=&only_failed=true
   GET  /api/promo/order                  Inspect one order's tags/attributes/items: ?order=%231001
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
   POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
@@ -31,7 +32,7 @@ from pydantic import BaseModel, Field
 from ..common.redis_client import get_redis
 from datetime import date
 
-from . import consent, optin, order_lookup, schedule, sender, shopify_sync, writeback
+from . import consent, delivery, optin, order_lookup, schedule, sender, shopify_sync, writeback
 
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
@@ -222,6 +223,17 @@ async def send_run(dry_run: bool = False, include_upcoming: bool | None = None,
     _require_key(x_api_key)
     return await sender.run(dry_run=dry_run, include_upcoming=include_upcoming, limit=limit,
                             repeat_test=repeat_test)
+
+
+@router.get("/send/statuses")
+async def send_statuses(day: date | None = None, only_failed: bool = False,
+                        x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    rows = await delivery.read(day, only_failed=only_failed)
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return {"counts": counts, "rows": rows}
 
 
 @router.get("/send/log")
