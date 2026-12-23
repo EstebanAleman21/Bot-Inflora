@@ -1,6 +1,9 @@
 """
 Live "can we message this person?" check, evaluated at send time.
 
+Default policy (PROMO_CONSENT_MODE=opt_out): sendable = we have a phone number and the person
+has not opted out. Switch to PROMO_CONSENT_MODE=opt_in to require an explicit opt-in instead.
+
 Two sources of explicit consent events:
   * Shopify  : customer.smsMarketingConsent  (SUBSCRIBED / UNSUBSCRIBED + consentUpdatedAt)
   * Local    : promo:optin:{phone} records we wrote ourselves (WhatsApp BAJA/ALTA, in-store
@@ -15,6 +18,7 @@ from typing import Any
 
 from ..common.shopify import shopify_gql
 from . import optin
+from .config import consent_mode
 from .shopify_sync import _parse_ts
 from .writeback import find_customer_ids
 
@@ -41,8 +45,16 @@ query PromoCustomerConsent($id: ID!) {{
 _EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 
-def decide(shop_consent: dict | None, local: dict | None) -> tuple[bool, str]:
-    """Pure decision: (sendable, reason). Newest explicit event wins."""
+def decide(shop_consent: dict | None, local: dict | None,
+           mode: str | None = None) -> tuple[bool, str]:
+    """Pure decision: (sendable, reason). Newest explicit event wins.
+
+    With no explicit event at all: opt_out mode (default) allows sending ("no_objection"),
+    opt_in mode refuses ("no_consent"). An explicit opt-out (WhatsApp BAJA, admin opt-out,
+    or Shopify UNSUBSCRIBED) always blocks, in both modes, until a newer opt-in.
+    Shopify's NOT_SUBSCRIBED / PENDING / null are NOT explicit events and are ignored.
+    """
+    mode = mode or consent_mode()
     events: list[tuple[datetime, str, str]] = []   # (when, "in"|"out", origin)
     state = (shop_consent or {}).get("marketingState")
     if state in ("SUBSCRIBED", "UNSUBSCRIBED"):
@@ -52,7 +64,7 @@ def decide(shop_consent: dict | None, local: dict | None) -> tuple[bool, str]:
         when = _parse_ts(local.get("at")) or _EPOCH
         events.append((when, "in" if local["status"] == "opted_in" else "out", "local"))
     if not events:
-        return False, "no_consent"
+        return (True, "no_objection") if mode == "opt_out" else (False, "no_consent")
     # On a timestamp tie, "out" wins (sorted last).
     when, kind, origin = max(events, key=lambda e: (e[0], e[1] == "out"))
     if kind == "in":
