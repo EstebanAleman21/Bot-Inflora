@@ -108,3 +108,47 @@ async def check(order: str | None = None, customer_id: str | None = None,
             "first_name": (customer or {}).get("firstName"),
             "shopify_state": (shop or {}).get("marketingState"),
             "local_status": local["status"] if local else None}
+
+
+_LIST_QUERY = """
+query PromoListCustomers($first: Int!, $sortKey: CustomerSortKeys!) {
+  customers(first: $first, sortKey: $sortKey, reverse: true) {
+    nodes {
+      id firstName lastName phone createdAt numberOfOrders
+      amountSpent { amount currencyCode }
+      defaultAddress { phone }
+      smsMarketingConsent { marketingState marketingOptInLevel consentUpdatedAt }
+      orders(first: 1, sortKey: CREATED_AT, reverse: true) { nodes { name tags } }
+    }
+  }
+}
+"""
+
+_SORT_KEYS = {"recent": "CREATED_AT", "top": "TOTAL_SPENT"}
+
+
+async def list_customers(limit: int = 50, sort: str = "recent") -> list[dict]:
+    """Customers with their consent state and latest order, for picking test data."""
+    resp = await shopify_gql(_LIST_QUERY, {"first": limit, "sortKey": _SORT_KEYS[sort]})
+    if resp.get("errors"):
+        raise RuntimeError(f"Shopify GraphQL errors: {resp['errors']}")
+    out = []
+    for c in resp["data"]["customers"]["nodes"]:
+        phone = optin.normalize_phone(c.get("phone") or (c.get("defaultAddress") or {}).get("phone") or "")
+        shop = c.get("smsMarketingConsent")
+        sendable, reason = decide(shop, await optin.get_record(phone) if phone else None)
+        last = ((c.get("orders") or {}).get("nodes") or [None])[0]
+        out.append({
+            "customer_id": c["id"],
+            "name": f"{c.get('firstName') or ''} {c.get('lastName') or ''}".strip(),
+            "phone": phone or None,
+            "created_at": c.get("createdAt"),
+            "orders": c.get("numberOfOrders"),
+            "spent": c.get("amountSpent"),
+            "last_order": last["name"] if last else None,
+            "last_order_tags": last["tags"] if last else [],
+            "shopify_sms": (shop or {}).get("marketingState"),
+            "sendable": sendable and bool(phone),
+            "reason": reason if phone else "no_phone",
+        })
+    return out
