@@ -6,10 +6,9 @@ pull   : finds orders tagged "ocasion: cumpleaños|cumpleanos|aniversario" whose
          Safe to run as often as you like (idempotent). SENDS NOTHING.
 preview: same computation, stores nothing.
 
-Who gets scheduled: the order's CUSTOMER (the buyer). Their phone is taken, in order, from the
-customer profile, the order's contact phone, then the billing address. The shipping-address phone
-is the recipient's and is never used, and an order/billing phone that equals the shipping phone is
-rejected as probably the recipient's.
+Who gets scheduled: the order's CUSTOMER (the buyer). Their phone is the customer-profile phone, or
+(fallback on) the order's contact phone. Billing and shipping phones are never used: both are normally
+the recipient's (see phone-audit). Orders without a usable buyer phone are skipped and counted.
 
 Redis layout
   promo:sched:{order number}      JSON entry  {status: scheduled|sent|cancelled, ...}
@@ -39,7 +38,7 @@ query PromoScheduleOrders($q: String!, $cursor: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id name createdAt tags phone
-      billingAddress { phone firstName }
+      billingAddress { phone }
       shippingAddress { phone firstName }
       customAttributes { key value }
       customer { id firstName phone smsMarketingConsent { marketingState consentUpdatedAt } }
@@ -61,31 +60,19 @@ def local_today() -> date:
 
 
 def phone_fallback_enabled() -> bool:
-    """On by default: the order/billing phone stands in for a missing customer phone.
+    """On by default: the order contact phone stands in for a missing customer phone.
     PROMO_PHONE_FALLBACK=off disables it. Evidence: GET /api/promo/schedule/phone-audit?month=YYYY-MM"""
     return os.getenv("PROMO_PHONE_FALLBACK", "on").strip().lower() not in ("off", "false", "0", "no")
-
-
-def _first_word(name: str | None) -> str:
-    w = occasions.normalize(name or "").split(" ")[0] if name and name.strip() else ""
-    return w
-
-
-def billing_is_buyers(o: dict) -> bool:
-    """The billing address is in the buyer's name (first word of the first names match)."""
-    buyer = _first_word((o.get("customer") or {}).get("firstName"))
-    billing = _first_word((o.get("billingAddress") or {}).get("firstName"))
-    return bool(buyer) and buyer == billing
 
 
 def pick_phone(o: dict, fallback: bool | None = None) -> tuple[str, str]:
     """(canonical phone, source) of the BUYER, or ("", reason).
 
-    reason: no_phone | recipient_phone | billing_unverified.
-    Customer profile phone first. With the fallback on: the order's contact phone (in the March-Nov
-    data it always matched the buyer), then the billing phone, but only if it differs from the
-    shipping phone AND the billing address is in the buyer's name (in the data, 94% of billing phones
-    were the recipient's, because checkout copies the shipping address into billing).
+    Sources: the customer profile phone, then (fallback on) the order's contact phone. The order
+    phone matched the buyer in 118 of 118 comparable November orders. The billing phone is NOT used:
+    it was the recipient's in 113 of 120 comparable orders (checkout copies shipping into billing),
+    and the shipping phone is the recipient's by definition.
+    reason: no_phone | recipient_phone (order phone equal to the shipping phone).
     """
     if fallback is None:
         fallback = phone_fallback_enabled()
@@ -93,20 +80,17 @@ def pick_phone(o: dict, fallback: bool | None = None) -> tuple[str, str]:
     ship = optin.normalize_phone((o.get("shippingAddress") or {}).get("phone") or "")
     candidates = [("customer", c.get("phone"))]
     if fallback:
-        candidates += [("order", o.get("phone")), ("billing", (o.get("billingAddress") or {}).get("phone"))]
-    saw_recipient = saw_unverified = False
+        candidates.append(("order", o.get("phone")))
+    saw_recipient = False
     for source, raw in candidates:
         p = optin.normalize_phone(raw or "")
         if len(p) < 11:
             continue
         if source != "customer" and ship and p == ship:
-            saw_recipient = True   # the fallback phone is the delivery contact, not the buyer
-            continue
-        if source == "billing" and not billing_is_buyers(o):
-            saw_unverified = True  # can't show the billing address belongs to the buyer
+            saw_recipient = True   # the order phone is the delivery contact, not the buyer
             continue
         return p, source
-    return "", ("recipient_phone" if saw_recipient else "billing_unverified" if saw_unverified else "no_phone")
+    return "", ("recipient_phone" if saw_recipient else "no_phone")
 
 
 def _marker_keys(e: dict) -> list[str]:
@@ -163,12 +147,12 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
     orders, truncated = await _fetch(_search_query(created_from, created_to, scan), max_pages)
 
     counts = {k: 0 for k in ("scheduled", "outside_window", "no_customer", "no_phone",
-                             "recipient_phone", "billing_unverified", "no_name", "opted_out", "duplicate_customer",
+                             "recipient_phone", "no_name", "opted_out", "duplicate_customer",
                              "no_phone_but_fallback_would_find_one")}
     other: dict[str, int] = {}
     candidates: list[dict] = []
     # Order numbers behind the phone counts, so they can be opened in the Shopify admin.
-    phone_orders: dict[str, list[str]] = {"recipient_phone": [], "billing_unverified": [], "no_phone": [],
+    phone_orders: dict[str, list[str]] = {"recipient_phone": [], "no_phone": [],
                                           "no_phone_but_fallback_would_find_one": []}
 
     for o in orders:
@@ -228,10 +212,9 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         entries.append(e)
     counts["scheduled"] = len(entries)
     entries.sort(key=lambda e: (e["send_date"], e["order"]))
-    for src in ("customer", "order", "billing"):
+    for src in ("customer", "order"):
         counts[f"phone_from_{src}"] = sum(e["phone_source"] == src for e in entries)
     order_lists = {"phone_from_order": [e["order"] for e in entries if e["phone_source"] == "order"],
-                   "phone_from_billing": [e["order"] for e in entries if e["phone_source"] == "billing"],
                    **phone_orders}
     return {"today": today.isoformat(), "days": days, "scan": scan, "scanned_orders": len(orders),
             "truncated": truncated, "counts": counts, "orders": order_lists,
@@ -358,9 +341,7 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
         "no_customer_phone",
         "nocust_order_present", "nocust_order_is_recipient", "nocust_billing_present",
         "nocust_billing_is_recipient", "nocust_order_equals_billing",
-        "nocust_no_fallback_phone_at_all",
-        "nocust_billing_differs_from_shipping", "nocust_billing_name_matches_buyer",
-        "nocust_billing_differs_and_name_matches")}
+        "nocust_no_fallback_phone_at_all")}
     sample: list[dict] = []
     cats: dict[str, list[str]] = {k: [] for k in (
         "order_phone_is_recipient", "order_phone_is_neither", "billing_phone_is_recipient",
@@ -406,17 +387,12 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
             st["nocust_billing_present"] += bool(n["billing"])
             st["nocust_billing_is_recipient"] += bool(n["billing"] and n["billing"] == n["shipping"])
             st["nocust_order_equals_billing"] += bool(n["order"] and n["order"] == n["billing"])
-            st["nocust_no_fallback_phone_at_all"] += not (n["order"] or n["billing"])
-            if n["billing"]:
-                differs = n["billing"] != n["shipping"]
-                st["nocust_billing_differs_from_shipping"] += differs
-                st["nocust_billing_name_matches_buyer"] += billing_is_buyers(o)
-                st["nocust_billing_differs_and_name_matches"] += differs and billing_is_buyers(o)
+            st["nocust_no_fallback_phone_at_all"] += not n["order"]
             if n["order"] and n["order"] == n["shipping"]:
                 note("no_customer_phone_order_phone_is_recipient", o["name"])
             elif n["order"]:
                 note("no_customer_phone_order_phone_present", o["name"])
-            if not (n["order"] or n["billing"]):
+            if not n["order"]:
                 note("no_customer_phone_and_nothing_to_fall_back_on", o["name"])
         if len(sample) < limit:
             chosen, source = pick_phone(o, fallback=True)

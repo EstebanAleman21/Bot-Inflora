@@ -109,15 +109,16 @@ class TestBuild:
         assert r["counts"]["no_phone"] == 1 and r["entries"] == []
 
     @pytest.mark.asyncio
-    async def test_phone_fallback_order_then_billing_and_source_recorded(self, redis, monkeypatch):
+    async def test_phone_fallback_uses_order_phone_but_never_billing(self, redis, monkeypatch):
         monkeypatch.setenv("PROMO_PHONE_FALLBACK", "on")
         nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
                  order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
                  order(3, ["ocasion: cumpleaños"], phone="+525500003333", order_phone="+525500001112", cid=3)]
         with gql(nodes):
             r = await schedule.build(today=TODAY)
-        assert {e["order"]: e["phone_source"] for e in r["entries"]} == {"#1": "order", "#2": "billing", "#3": "customer"}
+        assert {e["order"]: e["phone_source"] for e in r["entries"]} == {"#1": "order", "#3": "customer"}
         assert {e["order"]: e["phone"] for e in r["entries"]}["#3"] == "525500003333"   # customer phone wins
+        assert r["counts"]["no_phone"] == 1 and r["orders"]["no_phone"] == ["#2"]       # billing-only: not used
 
     @pytest.mark.asyncio
     async def test_fallback_phone_equal_to_shipping_phone_is_rejected_as_recipient(self, redis, monkeypatch):
@@ -139,16 +140,16 @@ class TestBuild:
     @pytest.mark.asyncio
     async def test_preview_lists_the_order_numbers_behind_each_phone_outcome(self, redis):
         nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
-                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
+                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),   # billing: ignored
                  order(3, ["ocasion: cumpleaños"], phone="+525500003333", cid=3),
                  order(4, ["ocasion: cumpleaños"], phone=None, order_phone="5500004444", shipping="+525500004444", cid=4),
                  order(5, ["ocasion: cumpleaños"], phone=None, cid=5)]
         with gql(nodes):
             r = await schedule.build(today=TODAY)
-        assert r["orders"] == {"phone_from_order": ["#1"], "phone_from_billing": ["#2"],
-                               "recipient_phone": ["#4"], "billing_unverified": [], "no_phone": ["#5"],
-                               "no_phone_but_fallback_would_find_one": []}
-        assert (r["counts"]["phone_from_customer"], r["counts"]["phone_from_order"], r["counts"]["phone_from_billing"]) == (1, 1, 1)
+        assert r["orders"] == {"phone_from_order": ["#1"], "recipient_phone": ["#4"],
+                               "no_phone": ["#2", "#5"], "no_phone_but_fallback_would_find_one": []}
+        assert (r["counts"]["phone_from_customer"], r["counts"]["phone_from_order"]) == (1, 1)
+        assert "phone_from_billing" not in r["counts"] and "billing_unverified" not in r["counts"]
 
     @pytest.mark.asyncio
     async def test_recoverable_orders_listed_when_fallback_is_off(self, redis, monkeypatch):
@@ -158,22 +159,7 @@ class TestBuild:
         assert r["orders"]["no_phone_but_fallback_would_find_one"] == ["#1"]
 
     @pytest.mark.asyncio
-    async def test_billing_phone_needs_the_billing_address_to_be_in_the_buyers_name(self, redis):
-        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, name="Ana", billing="+525500001111", billing_name="Ana", cid=1),
-                 order(2, ["ocasion: cumpleaños"], phone=None, name="Ana", billing="+525500002222", billing_name="Lupita", cid=2)]
-        with gql(nodes):
-            r = await schedule.build(today=TODAY)
-        assert [e["order"] for e in r["entries"]] == ["#1"]
-        assert r["orders"]["billing_unverified"] == ["#2"] and r["counts"]["billing_unverified"] == 1
-
-    def test_billing_name_comparison_ignores_case_accents_and_surnames(self):
-        o = {"customer": {"firstName": "José Luis"}, "billingAddress": {"firstName": "JOSE"}}
-        assert schedule.billing_is_buyers(o) is True
-        assert schedule.billing_is_buyers({"customer": {"firstName": "Ana"}, "billingAddress": {"firstName": None}}) is False
-        assert schedule.billing_is_buyers({"customer": {"firstName": ""}, "billingAddress": {"firstName": ""}}) is False
-
-    @pytest.mark.asyncio
-    async def test_order_phone_is_still_accepted_without_a_name_check(self, redis):
+    async def test_order_phone_is_accepted_as_fallback(self, redis):
         with gql([order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111")]):
             r = await schedule.build(today=TODAY)
         assert r["entries"][0]["phone_source"] == "order"
