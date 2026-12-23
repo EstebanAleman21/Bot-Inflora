@@ -40,15 +40,27 @@ class TestOccasions:
         assert occasions.send_date(date(2024, 2, 29)) == date(2025, 2, 25)   # Feb 29 -> Feb 28
 
     def test_clean_first_name(self):
-        assert occasions.clean_first_name("JUAN GERARDO") == "Juan Gerardo"
+        assert occasions.clean_first_name("JUAN GERARDO") == "Juan"
         assert occasions.clean_first_name("pablo") == "Pablo"
-        assert occasions.clean_first_name("María José") == "María José"
+        assert occasions.clean_first_name("María José") == "María"
+        assert occasions.clean_first_name("Rogelio (hijo)") == "Rogelio"
+        assert occasions.clean_first_name("Evangelina Hauser") == "Evangelina"
+        assert occasions.clean_first_name("Sra. Cordelia") == "Cordelia"
+        assert occasions.clean_first_name("DR. juan") == "Juan"
+        assert occasions.clean_first_name("(hijo)") is None
         assert occasions.clean_first_name("  ") is None and occasions.clean_first_name(None) is None
+
+    def test_order_with_several_ocasion_tags(self):
+        assert occasions.classify_tags(["ocasion: bride", "ocasion: aniversario"]) == ("aniversario", ["bride"])
+        assert occasions.classify_tags(["ocasion: bride"]) == (None, ["bride"])
+        assert occasions.classify_tags(["Mismo dia"]) == (None, [])
 
 
 def order(num, tags, date_attr="2026-01-03", phone="+525500005551", name="Test", cid=1, created="2026-01-02T22:49:54Z",
-          shop=None, customer=True):
+          shop=None, customer=True, order_phone=None, billing=None, shipping=None):
     return {"id": f"gid://shopify/Order/{num}", "name": f"#{num}", "createdAt": created, "tags": tags,
+            "phone": order_phone, "billingAddress": {"phone": billing} if billing else None,
+            "shippingAddress": {"phone": shipping} if shipping else None,
             "customAttributes": [{"key": "DATE", "value": date_attr}] if date_attr else [],
             "customer": {"id": f"gid://shopify/Customer/{cid}", "firstName": name, "phone": phone,
                          "smsMarketingConsent": shop} if customer else None}
@@ -81,8 +93,8 @@ class TestBuild:
 
     @pytest.mark.asyncio
     async def test_both_spellings_and_both_occasions(self, redis):
-        nodes = [order(1, ["ocasion: cumpleaños"], cid=1), order(2, ["ocasion: cumpleanos"], cid=2),
-                 order(3, ["ocasion: aniversario"], cid=3), order(4, ["ocasion: otro"], cid=4)]
+        nodes = [order(1, ["ocasion: cumpleaños"], cid=1, phone="+525500005551"), order(2, ["ocasion: cumpleanos"], cid=2, phone="+525500005552"),
+                 order(3, ["ocasion: aniversario"], cid=3, phone="+525500005553"), order(4, ["ocasion: otro"], cid=4, phone="+525500005554")]
         with gql(nodes):
             r = await schedule.build(today=TODAY, scan=True)
         assert sorted(e["occasion"] for e in r["entries"]) == ["aniversario", "cumpleanos", "cumpleanos"]
@@ -95,6 +107,61 @@ class TestBuild:
         with gql([n]):
             r = await schedule.build(today=TODAY)
         assert r["counts"]["no_phone"] == 1 and r["entries"] == []
+
+    @pytest.mark.asyncio
+    async def test_phone_fallback_order_then_billing_and_source_recorded(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_PHONE_FALLBACK", "on")
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
+                 order(3, ["ocasion: cumpleaños"], phone="+525500003333", order_phone="+525500001112", cid=3)]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert {e["order"]: e["phone_source"] for e in r["entries"]} == {"#1": "order", "#2": "billing", "#3": "customer"}
+        assert {e["order"]: e["phone"] for e in r["entries"]}["#3"] == "525500003333"   # customer phone wins
+
+    @pytest.mark.asyncio
+    async def test_fallback_phone_equal_to_shipping_phone_is_rejected_as_recipient(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_PHONE_FALLBACK", "on")
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="5500004444", shipping="+52 55 0000 4444", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, shipping="+525500005555", cid=2)]   # only a recipient phone
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"] == [] and r["counts"]["recipient_phone"] == 1 and r["counts"]["no_phone"] == 1
+
+    @pytest.mark.asyncio
+    async def test_fallback_can_be_turned_off_and_reports_what_it_would_find(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_PHONE_FALLBACK", "off")
+        with gql([order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111")]):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"] == [] and r["counts"]["no_phone"] == 1
+        assert r["counts"]["no_phone_but_fallback_would_find_one"] == 1
+
+    @pytest.mark.asyncio
+    async def test_preview_lists_the_order_numbers_behind_each_phone_outcome(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, billing="+525500002222", cid=2),
+                 order(3, ["ocasion: cumpleaños"], phone="+525500003333", cid=3),
+                 order(4, ["ocasion: cumpleaños"], phone=None, order_phone="5500004444", shipping="+525500004444", cid=4),
+                 order(5, ["ocasion: cumpleaños"], phone=None, cid=5)]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert r["orders"] == {"phone_from_order": ["#1"], "phone_from_billing": ["#2"],
+                               "recipient_phone": ["#4"], "no_phone": ["#5"],
+                               "no_phone_but_fallback_would_find_one": []}
+        assert (r["counts"]["phone_from_customer"], r["counts"]["phone_from_order"], r["counts"]["phone_from_billing"]) == (1, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_recoverable_orders_listed_when_fallback_is_off(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_PHONE_FALLBACK", "off")
+        with gql([order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111")]):
+            r = await schedule.build(today=TODAY)
+        assert r["orders"]["no_phone_but_fallback_would_find_one"] == ["#1"]
+
+    @pytest.mark.asyncio
+    async def test_buyer_ordering_for_themselves_keeps_customer_phone(self, redis):
+        with gql([order(1, ["ocasion: cumpleaños"], phone="+525500006666", shipping="+525500006666")]):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"][0]["phone_source"] == "customer"
 
     @pytest.mark.asyncio
     async def test_skips_no_customer_no_name_and_window(self, redis):
@@ -132,6 +199,28 @@ class TestBuild:
         with gql(nodes):
             r = await schedule.build(today=TODAY)
         assert [e["order"] for e in r["entries"]] == ["#1", "#3"] and r["counts"]["duplicate_customer"] == 1
+
+    @pytest.mark.asyncio
+    async def test_order_with_extra_ocasion_tag_is_still_scheduled(self, redis):
+        with gql([order(1, ["ocasion: bride", "ocasion: aniversario"])]):
+            r = await schedule.build(today=TODAY)
+        assert r["counts"]["scheduled"] == 1 and r["entries"][0]["occasion"] == "aniversario"
+
+    @pytest.mark.asyncio
+    async def test_same_phone_on_two_profiles_gets_one_reminder(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone="+525500006507", cid=1, name="Mavis", date_attr="2026-01-10"),
+                 order(2, ["ocasion: cumpleaños"], phone="525500006507", cid=2, name="Valeria", date_attr="2026-01-26")]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert [e["order"] for e in r["entries"]] == ["#1"] and r["counts"]["duplicate_customer"] == 1
+
+    @pytest.mark.asyncio
+    async def test_same_phone_is_deduped_across_runs_too(self, redis):
+        with gql([order(1, ["ocasion: cumpleaños"], phone="+525500006507", cid=1, date_attr="2026-01-03")]):
+            await schedule.pull(today=TODAY)
+        with gql([order(2, ["ocasion: cumpleaños"], phone="+525500006507", cid=2, date_attr="2026-01-06")]):
+            r = await schedule.pull(today=date(2026, 12, 29))
+        assert r["stored"]["duplicate_of_earlier_run"] == 1
 
     @pytest.mark.asyncio
     async def test_truncated_and_errors(self, redis):
@@ -238,3 +327,64 @@ class TestEndpoints:
         assert client.get("/api/promo/cron/pull", headers={"Authorization": "Bearer wrong"}).status_code == 401
         with gql([]):
             assert client.get("/api/promo/cron/pull", headers={"Authorization": "Bearer s"}).status_code == 200
+
+
+class TestPhoneAudit:
+    @pytest.mark.asyncio
+    async def test_fallback_is_on_by_default(self, redis, monkeypatch):
+        monkeypatch.delenv("PROMO_PHONE_FALLBACK", raising=False)
+        with gql([order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111")]):
+            r = await schedule.build(today=TODAY)
+        assert r["entries"][0]["phone_source"] == "order"
+
+    @pytest.mark.asyncio
+    async def test_month_audit_answers_whose_number_each_field_holds(self, redis):
+        def o(n, cust, order_ph, bill, ship, tags=("ocasion: otro",)):
+            return order(n, list(tags), phone=cust, order_phone=order_ph, billing=bill, shipping=ship, cid=n)
+        nodes = [  # buyer and recipient differ: order phone = buyer (x2), = recipient (x1)
+            o(1, "+525500000001", "+525500000001", None, "+525500000101"),
+            o(2, "+525500000002", "+525500000002", "+525500000002", "+525500000102"),
+            o(3, "+525500000003", "+525500000103", None, "+525500000103"),
+            # no customer phone: order phone present and different from shipping (looks like buyer)
+            o(4, None, "+525500000004", None, "+525500000104"),
+            o(5, None, None, None, "+525500000105"),
+        ]
+        g = AsyncMock(return_value=page(nodes))
+        with patch.object(schedule, "shopify_gql", g):
+            out = await schedule.phone_audit(month="2026-11")
+        assert g.await_args.args[1]["q"] == "created_at:>=2026-11-01 created_at:<=2026-11-30"
+        st = out["stats"]
+        assert out["scope"] == "2026-11" and st["orders"] == 5      # no occasion filter in month mode
+        assert st["buyer_and_recipient_phones_differ"] == 3
+        assert (st["order_is_buyer"], st["order_is_recipient"], st["order_is_neither"]) == (2, 1, 0)
+        assert (st["billing_present"], st["billing_is_buyer"]) == (1, 1)
+        assert st["no_customer_phone"] == 2 and st["nocust_order_present"] == 1
+        assert st["nocust_order_is_recipient"] == 0 and st["nocust_no_fallback_phone_at_all"] == 1
+        assert "5500000001" not in str(out["sample"][0]["phones_last4"])   # last 4 only
+        assert out["orders"]["order_phone_is_recipient"] == ["#3"]
+        assert out["orders"]["no_customer_phone_order_phone_present"] == ["#4"]
+        assert out["orders"]["no_customer_phone_and_nothing_to_fall_back_on"] == ["#5"]
+
+    @pytest.mark.asyncio
+    async def test_stats_and_sample_show_last4_only(self, redis, monkeypatch):
+        monkeypatch.delenv("PROMO_PHONE_FALLBACK", raising=False)
+        nodes = [order(1, ["ocasion: cumpleaños"], phone=None, order_phone="+525500001111", shipping="+525500001111", cid=1),
+                 order(2, ["ocasion: cumpleaños"], phone=None, order_phone="+525500002222", shipping="+525500009999", billing="+525500002222", cid=2),
+                 order(3, ["ocasion: cumpleaños"], phone="+525500003333", order_phone="+525500003333", cid=3),
+                 order(4, ["ocasion: otro"], cid=4)]
+        with gql(nodes):
+            out = await schedule.phone_audit(today=TODAY)
+        st = out["stats"]
+        assert st["orders"] == 3 and st["customer_phone"] == 1 and st["order_phone"] == 3
+        assert st["no_customer_phone"] == 2 and st["nocust_order_present"] == 2
+        assert st["nocust_order_is_recipient"] == 1 and st["nocust_order_equals_billing"] == 1
+        s1, s2 = out["sample"][0], out["sample"][1]
+        assert s1["phones_last4"] == {"customer": None, "order": "1111", "billing": None, "shipping": "1111"}
+        assert s1["fallback_would_pick"]["reason"] == "recipient_phone"
+        assert s2["fallback_would_pick"] == {"source": "order", "last4": "2222"}
+        assert "5500001111" not in str(out)
+
+    def test_endpoint(self, redis):
+        with gql([order(1, ["ocasion: cumpleaños"])]), patch.object(schedule, "local_today", return_value=TODAY):
+            out = client.get("/api/promo/schedule/phone-audit").json()
+        assert out["stats"]["orders"] == 1
