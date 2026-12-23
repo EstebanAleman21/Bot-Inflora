@@ -33,6 +33,21 @@ async def send_text(to: str, body: str, *, url: str | None = None, token: str | 
     }, url=url, token=token)
 
 
+async def send_template(to: str, name: str, language: str, body_params: list[str] | None = None,
+                        *, url: str | None = None, token: str | None = None) -> dict:
+    """Send an approved message template. body_params fill {{1}}, {{2}}... in order. Returns Meta's response."""
+    template: dict = {"name": name, "language": {"code": language}}
+    if body_params:
+        template["components"] = [{"type": "body",
+                                   "parameters": [{"type": "text", "text": p} for p in body_params]}]
+    return await _wa_post({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "template",
+        "template": template,
+    }, url=url, token=token)
+
+
 async def send_buttons(to: str, body: str, buttons: list[dict]) -> None:
     """
     Send an interactive reply-buttons message.

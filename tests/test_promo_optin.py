@@ -37,6 +37,19 @@ class FakeRedis:
     async def llen(self, k):
         return len(self.kv.get(k) or [])
 
+    async def incr(self, k):
+        self.kv[k] = int(self.kv.get(k) or 0) + 1
+        return self.kv[k]
+
+    async def expire(self, k, seconds):
+        return True
+
+    async def delete(self, k):
+        return 1 if self.kv.pop(k, None) is not None else 0
+
+    async def lrange(self, k, a, b):
+        return list(self.kv.get(k) or [])
+
     async def zrange(self, k, a, b):
         return [m for m, _ in sorted(self.z.get(k, {}).items(), key=lambda kv: kv[1])]
 

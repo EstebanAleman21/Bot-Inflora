@@ -12,6 +12,10 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   GET  /api/promo/schedule               Stored reminders: ?status=scheduled|sent|cancelled
   POST /api/promo/schedule/cancel        ?order=%231001
   GET  /api/promo/cron/pull              For Vercel Cron: Authorization: Bearer $CRON_SECRET
+  GET  /api/promo/cron/send              Vercel Cron: runs the send job (test/live/dry per env flags)
+  GET  /api/promo/send/status            Mode, test numbers (last 4), cap, templates, warnings
+  POST /api/promo/send/run               Run the send job now: ?dry_run=true|false&include_upcoming&limit&repeat_test
+  GET  /api/promo/send/log               Send attempts for a day: ?day=2026-12-23
   GET  /api/promo/order                  Inspect one order's tags/attributes/items: ?order=%231001
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
   POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
@@ -25,7 +29,9 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..common.redis_client import get_redis
-from . import consent, optin, order_lookup, schedule, shopify_sync, writeback
+from datetime import date
+
+from . import consent, optin, order_lookup, schedule, sender, shopify_sync, writeback
 
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
@@ -162,7 +168,7 @@ async def schedule_pull(days: int = Query(35, ge=1, le=120), scan: bool = False,
 
 
 @router.get("/schedule")
-async def schedule_list(status: Literal["scheduled", "sent", "cancelled"] | None = None,
+async def schedule_list(status: Literal["scheduled", "sent", "cancelled", "missed", "failed", "skipped_optout"] | None = None,
                         limit: int = Query(100, ge=1, le=500),
                         x_api_key: str | None = Header(default=None)) -> dict:
     _require_key(x_api_key)
@@ -178,19 +184,51 @@ async def schedule_cancel(order: str, x_api_key: str | None = Header(default=Non
     return {"cancelled": order}
 
 
-@router.get("/cron/pull")
-async def cron_pull(authorization: str | None = Header(default=None)) -> dict:
+def _require_cron(authorization: str | None) -> None:
     """Vercel Cron sends `Authorization: Bearer $CRON_SECRET`. Disabled until CRON_SECRET is set."""
     secret = os.getenv("CRON_SECRET", "")
     if not secret:
         raise HTTPException(status_code=503, detail="Set CRON_SECRET to enable the cron endpoint")
     if authorization != f"Bearer {secret}":
         raise HTTPException(status_code=401, detail="Invalid cron secret")
+
+
+@router.get("/cron/pull")
+async def cron_pull(authorization: str | None = Header(default=None)) -> dict:
+    _require_cron(authorization)
     try:
         result = await schedule.pull()
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
     return {"counts": result["counts"], "stored": result["stored"], "truncated": result["truncated"]}
+
+
+@router.get("/cron/send")
+async def cron_send(authorization: str | None = Header(default=None)) -> dict:
+    _require_cron(authorization)
+    return await sender.run()
+
+
+@router.get("/send/status")
+async def send_status(x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    return await sender.status()
+
+
+@router.post("/send/run")
+async def send_run(dry_run: bool = False, include_upcoming: bool | None = None,
+                   limit: int | None = Query(None, ge=0, le=500), repeat_test: bool = False,
+                   x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    return await sender.run(dry_run=dry_run, include_upcoming=include_upcoming, limit=limit,
+                            repeat_test=repeat_test)
+
+
+@router.get("/send/log")
+async def send_log(day: date | None = None, x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    rows = await sender.read_log(day)
+    return {"count": len(rows), "rows": rows}
 
 
 @router.get("/schedule/phone-audit")
