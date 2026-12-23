@@ -1,0 +1,236 @@
+"""
+Occasion reminder schedule (cumpleaños / aniversario).
+
+pull   : finds orders tagged "ocasion: cumpleaños|cumpleanos|aniversario" whose delivery date was
+         ~1 year ago and whose reminder falls in the next N days; stores them as "scheduled".
+         Safe to run as often as you like (idempotent). SENDS NOTHING.
+preview: same computation, stores nothing.
+
+Who gets scheduled: the order's CUSTOMER (the buyer) and only if they have their own phone on the
+customer profile. The shipping-address phone is the recipient's and is never used.
+
+Redis layout
+  promo:sched:{order number}      JSON entry  {status: scheduled|sent|cancelled, ...}
+  promo:sched:index               zset  member = order number, score = send date (UTC midnight)
+  promo:sched:cust:{cid}:{occasion}   JSON [{"order","send"}]: a buyer gets at most one reminder per
+                                      occasion within DEDUPE_DAYS (works across the new-year boundary)
+"""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from ..common.redis_client import get_redis
+from ..common.shopify import shopify_gql
+from . import consent, occasions, optin
+from .config import PREFIX
+
+ENTRY = PREFIX + "sched:"
+INDEX = PREFIX + "sched:index"
+MARKER = PREFIX + "sched:cust:"
+
+_QUERY = """
+query PromoScheduleOrders($q: String!, $cursor: String) {
+  orders(first: 100, after: $cursor, query: $q, sortKey: CREATED_AT) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name createdAt tags
+      customAttributes { key value }
+      customer { id firstName phone smsMarketingConsent { marketingState consentUpdatedAt } }
+    }
+  }
+}
+"""
+
+DEDUPE_DAYS = 30
+CREATED_LOOKBACK_DAYS = 90   # orders are often placed weeks before their delivery date
+
+
+def local_today() -> date:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Monterrey")).date()
+    except Exception:
+        return (datetime.now(timezone.utc) - timedelta(hours=6)).date()
+
+
+def _marker_key(e: dict) -> str:
+    return f"{MARKER}{e['customer_id'].rsplit('/', 1)[-1]}:{e['occasion']}"
+
+
+def _digits(order_name: str) -> str:
+    return order_name.lstrip("#")
+
+
+def _score(d: date) -> float:
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp()
+
+
+async def _fetch(q: str, max_pages: int) -> tuple[list[dict], bool]:
+    nodes: list[dict] = []
+    cursor: str | None = None
+    for _ in range(max_pages):
+        resp = await shopify_gql(_QUERY, {"q": q, "cursor": cursor})
+        if resp.get("errors"):
+            raise RuntimeError(f"Shopify GraphQL errors: {resp['errors']}")
+        block = resp["data"]["orders"]
+        nodes.extend(block["nodes"])
+        if not block["pageInfo"]["hasNextPage"]:
+            return nodes, False
+        cursor = block["pageInfo"]["endCursor"]
+    return nodes, True
+
+
+def _search_query(created_from: date, created_to: date, scan: bool) -> str:
+    q = f"created_at:>={created_from.isoformat()} created_at:<={created_to.isoformat()}"
+    if not scan:
+        tags = " OR ".join(f'tag:"{t}"' for t in occasions.SEARCH_TAGS)
+        q += f" ({tags})"
+    return q
+
+
+async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
+                today: date | None = None) -> dict[str, Any]:
+    """Compute the schedule for reminders due in [today, today + days]. Stores nothing.
+
+    scan=True skips the tag filter (heavier): it reads every order in the date window and also
+    reports which other "ocasion:" values exist, to spot misspelled tags.
+    """
+    today = today or local_today()
+    last_send = today + timedelta(days=days)
+    d_start = occasions.add_years(today + timedelta(days=occasions.SEND_DAYS_BEFORE), -1)
+    d_end = occasions.add_years(last_send + timedelta(days=occasions.SEND_DAYS_BEFORE), -1)
+    created_from = d_start - timedelta(days=CREATED_LOOKBACK_DAYS)
+    created_to = d_end + timedelta(days=1)
+
+    orders, truncated = await _fetch(_search_query(created_from, created_to, scan), max_pages)
+
+    counts = {k: 0 for k in ("scheduled", "outside_window", "no_customer", "no_phone",
+                             "no_name", "opted_out", "duplicate_customer")}
+    other: dict[str, int] = {}
+    candidates: list[dict] = []
+
+    for o in orders:
+        value = occasions.occasion_value(o["tags"])
+        occasion = occasions.classify(value)
+        if occasion is None:
+            if value:
+                other[value] = other.get(value, 0) + 1
+            continue
+        attrs = {a["key"]: a["value"] for a in o.get("customAttributes") or []}
+        dd, dd_src = occasions.delivery_date(attrs, o["tags"], o["createdAt"])
+        if dd is None:
+            counts["outside_window"] += 1
+            continue
+        sd = occasions.send_date(dd)
+        if not (today <= sd <= last_send):
+            counts["outside_window"] += 1
+            continue
+        c = o.get("customer")
+        if not c:
+            counts["no_customer"] += 1
+            continue
+        phone = optin.normalize_phone(c.get("phone") or "")
+        if len(phone) < 11:
+            counts["no_phone"] += 1
+            continue
+        name = occasions.clean_first_name(c.get("firstName"))
+        if not name:
+            counts["no_name"] += 1
+            continue
+        local = await optin.get_record(phone)
+        sendable, reason = consent.decide(c.get("smsMarketingConsent"), local)
+        if not sendable:
+            counts["opted_out"] += 1
+            continue
+        candidates.append({
+            "order": o["name"], "customer_id": c["id"], "first_name": name, "phone": phone,
+            "occasion": occasion, "delivery_date": dd.isoformat(), "delivery_date_source": dd_src,
+            "send_date": sd.isoformat(), "status": "scheduled",
+        })
+
+    candidates.sort(key=lambda e: (e["send_date"], e["order"]))
+    kept: dict[tuple[str, str], list[date]] = {}
+    entries: list[dict] = []
+    for e in candidates:
+        key = (e["customer_id"], e["occasion"])
+        sd = date.fromisoformat(e["send_date"])
+        if any(abs((sd - other).days) <= DEDUPE_DAYS for other in kept.get(key, [])):
+            counts["duplicate_customer"] += 1
+            continue
+        kept.setdefault(key, []).append(sd)
+        entries.append(e)
+    counts["scheduled"] = len(entries)
+    entries.sort(key=lambda e: (e["send_date"], e["order"]))
+    return {"today": today.isoformat(), "days": days, "scan": scan, "scanned_orders": len(orders),
+            "truncated": truncated, "counts": counts, "other_occasions": other, "entries": entries}
+
+
+def _public(e: dict) -> dict:
+    """Entry without the full phone number (last 4 digits only)."""
+    out = {k: v for k, v in e.items() if k != "phone"}
+    out["phone_last4"] = e["phone"][-4:] if e.get("phone") else None
+    return out
+
+
+async def pull(days: int = 35, scan: bool = False, max_pages: int = 10,
+               today: date | None = None) -> dict[str, Any]:
+    """build() + store. Existing sent/cancelled entries are never touched."""
+    result = await build(days=days, scan=scan, max_pages=max_pages, today=today)
+    redis = get_redis()
+    saved = kept = dup = 0
+    for e in result["entries"]:
+        order = _digits(e["order"])
+        existing = await redis.get(ENTRY + order)
+        if existing and json.loads(existing)["status"] != "scheduled":
+            kept += 1
+            continue
+        marker = _marker_key(e)
+        held = json.loads(await redis.get(marker) or "[]")
+        sd = date.fromisoformat(e["send_date"])
+        others = [h for h in held if h["order"] != order]
+        if any(abs((sd - date.fromisoformat(h["send"])).days) <= DEDUPE_DAYS for h in others):
+            dup += 1   # another order of the same buyer already holds a reminder around that time
+            continue
+        await redis.set(marker, json.dumps(others + [{"order": order, "send": e["send_date"]}]),
+                        ex=800 * 86400)
+        await redis.set(ENTRY + order, json.dumps(e))
+        await redis.zadd(INDEX, {order: _score(date.fromisoformat(e["send_date"]))})
+        saved += 1
+    result["stored"] = {"saved": saved, "kept_existing": kept, "duplicate_of_earlier_run": dup}
+    result["entries"] = [_public(e) for e in result["entries"]]
+    return result
+
+
+async def list_stored(status: str | None = None, limit: int = 100) -> list[dict]:
+    redis = get_redis()
+    out: list[dict] = []
+    for order in await redis.zrange(INDEX, 0, -1):
+        raw = await redis.get(ENTRY + order)
+        if not raw:
+            continue
+        e = json.loads(raw)
+        if status and e["status"] != status:
+            continue
+        out.append(_public(e))
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def cancel(order: str) -> bool:
+    redis = get_redis()
+    key = ENTRY + _digits(order)
+    raw = await redis.get(key)
+    if not raw:
+        return False
+    e = json.loads(raw)
+    if e["status"] == "scheduled":
+        e["status"] = "cancelled"
+        await redis.set(key, json.dumps(e))
+        # free the buyer's slot so another order of theirs can take the reminder
+        mk = _marker_key(e)
+        held = json.loads(await redis.get(mk) or "[]")
+        await redis.set(mk, json.dumps([h for h in held if h["order"] != _digits(order)]), ex=800 * 86400)
+    return True

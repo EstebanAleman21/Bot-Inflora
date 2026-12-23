@@ -18,8 +18,11 @@ class FakeRedis:
     async def get(self, k):
         return self.kv.get(k)
 
-    async def set(self, k, v, ex=None):
+    async def set(self, k, v, ex=None, nx=False):
+        if nx and k in self.kv:
+            return None
         self.kv[k] = v
+        return True
 
     async def zadd(self, k, m):
         self.z.setdefault(k, {}).update(m)
