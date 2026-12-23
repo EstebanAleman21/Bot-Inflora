@@ -6,6 +6,7 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   POST /api/promo/optins                 Record consent for phones you already have consent for
   POST /api/promo/optins/sync-shopify    Import Shopify SMS consent (dry_run=true by default)
   GET  /api/promo/customers              Pick test data: ?limit=50&sort=recent|top (needs an API key set)
+  GET  /api/promo/order                  Inspect one order's tags/attributes/items: ?order=%231001
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
   POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
 """
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..common.redis_client import get_redis
-from . import consent, optin, shopify_sync, writeback
+from . import consent, optin, order_lookup, shopify_sync, writeback
 
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
@@ -115,3 +116,16 @@ async def list_customers(limit: int = Query(50, ge=1, le=100),
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
     return {"count": len(customers), "sort": sort, "customers": customers}
+
+
+@router.get("/order")
+async def get_order(order: str, x_api_key: str | None = Header(default=None)) -> dict:
+    """Read-only. Shows only the customer's first name and the last 4 digits of their phone."""
+    _require_key(x_api_key)
+    try:
+        found = await order_lookup.lookup(order)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if found is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return found
