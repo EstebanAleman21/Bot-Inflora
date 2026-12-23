@@ -39,7 +39,7 @@ query PromoScheduleOrders($q: String!, $cursor: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id name createdAt tags phone
-      billingAddress { phone }
+      billingAddress { phone firstName }
       shippingAddress { phone firstName }
       customAttributes { key value }
       customer { id firstName phone smsMarketingConsent { marketingState consentUpdatedAt } }
@@ -66,26 +66,47 @@ def phone_fallback_enabled() -> bool:
     return os.getenv("PROMO_PHONE_FALLBACK", "on").strip().lower() not in ("off", "false", "0", "no")
 
 
+def _first_word(name: str | None) -> str:
+    w = occasions.normalize(name or "").split(" ")[0] if name and name.strip() else ""
+    return w
+
+
+def billing_is_buyers(o: dict) -> bool:
+    """The billing address is in the buyer's name (first word of the first names match)."""
+    buyer = _first_word((o.get("customer") or {}).get("firstName"))
+    billing = _first_word((o.get("billingAddress") or {}).get("firstName"))
+    return bool(buyer) and buyer == billing
+
+
 def pick_phone(o: dict, fallback: bool | None = None) -> tuple[str, str]:
-    """(canonical phone, source) of the BUYER, or ("", reason) with reason no_phone|recipient_phone."""
+    """(canonical phone, source) of the BUYER, or ("", reason).
+
+    reason: no_phone | recipient_phone | billing_unverified.
+    Customer profile phone first. With the fallback on: the order's contact phone (in the March-Nov
+    data it always matched the buyer), then the billing phone, but only if it differs from the
+    shipping phone AND the billing address is in the buyer's name (in the data, 94% of billing phones
+    were the recipient's, because checkout copies the shipping address into billing).
+    """
     if fallback is None:
         fallback = phone_fallback_enabled()
     c = o.get("customer") or {}
     ship = optin.normalize_phone((o.get("shippingAddress") or {}).get("phone") or "")
-    candidates = [("customer", c.get("phone"), False)]
+    candidates = [("customer", c.get("phone"))]
     if fallback:
-        candidates += [("order", o.get("phone"), True),
-                       ("billing", (o.get("billingAddress") or {}).get("phone"), True)]
-    saw_recipient = False
-    for source, raw, check_recipient in candidates:
+        candidates += [("order", o.get("phone")), ("billing", (o.get("billingAddress") or {}).get("phone"))]
+    saw_recipient = saw_unverified = False
+    for source, raw in candidates:
         p = optin.normalize_phone(raw or "")
         if len(p) < 11:
             continue
-        if check_recipient and ship and p == ship:
+        if source != "customer" and ship and p == ship:
             saw_recipient = True   # the fallback phone is the delivery contact, not the buyer
             continue
+        if source == "billing" and not billing_is_buyers(o):
+            saw_unverified = True  # can't show the billing address belongs to the buyer
+            continue
         return p, source
-    return "", ("recipient_phone" if saw_recipient else "no_phone")
+    return "", ("recipient_phone" if saw_recipient else "billing_unverified" if saw_unverified else "no_phone")
 
 
 def _marker_keys(e: dict) -> list[str]:
@@ -142,12 +163,12 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
     orders, truncated = await _fetch(_search_query(created_from, created_to, scan), max_pages)
 
     counts = {k: 0 for k in ("scheduled", "outside_window", "no_customer", "no_phone",
-                             "recipient_phone", "no_name", "opted_out", "duplicate_customer",
+                             "recipient_phone", "billing_unverified", "no_name", "opted_out", "duplicate_customer",
                              "no_phone_but_fallback_would_find_one")}
     other: dict[str, int] = {}
     candidates: list[dict] = []
     # Order numbers behind the phone counts, so they can be opened in the Shopify admin.
-    phone_orders: dict[str, list[str]] = {"recipient_phone": [], "no_phone": [],
+    phone_orders: dict[str, list[str]] = {"recipient_phone": [], "billing_unverified": [], "no_phone": [],
                                           "no_phone_but_fallback_would_find_one": []}
 
     for o in orders:
@@ -337,7 +358,9 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
         "no_customer_phone",
         "nocust_order_present", "nocust_order_is_recipient", "nocust_billing_present",
         "nocust_billing_is_recipient", "nocust_order_equals_billing",
-        "nocust_no_fallback_phone_at_all")}
+        "nocust_no_fallback_phone_at_all",
+        "nocust_billing_differs_from_shipping", "nocust_billing_name_matches_buyer",
+        "nocust_billing_differs_and_name_matches")}
     sample: list[dict] = []
     cats: dict[str, list[str]] = {k: [] for k in (
         "order_phone_is_recipient", "order_phone_is_neither", "billing_phone_is_recipient",
@@ -384,6 +407,11 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
             st["nocust_billing_is_recipient"] += bool(n["billing"] and n["billing"] == n["shipping"])
             st["nocust_order_equals_billing"] += bool(n["order"] and n["order"] == n["billing"])
             st["nocust_no_fallback_phone_at_all"] += not (n["order"] or n["billing"])
+            if n["billing"]:
+                differs = n["billing"] != n["shipping"]
+                st["nocust_billing_differs_from_shipping"] += differs
+                st["nocust_billing_name_matches_buyer"] += billing_is_buyers(o)
+                st["nocust_billing_differs_and_name_matches"] += differs and billing_is_buyers(o)
             if n["order"] and n["order"] == n["shipping"]:
                 note("no_customer_phone_order_phone_is_recipient", o["name"])
             elif n["order"]:
