@@ -28,10 +28,30 @@ def redis():
 
 
 class TestDecide:
-    def test_no_events_means_not_sendable(self):
+    def test_no_events_means_not_sendable_in_opt_in_mode(self):
+        assert consent.decide(None, None, mode="opt_in") == (False, "no_consent")
+        assert consent.decide(_shop("NOT_SUBSCRIBED"), None, mode="opt_in") == (False, "no_consent")
+        assert consent.decide(_shop("PENDING"), None, mode="opt_in") == (False, "no_consent")
+
+    def test_no_events_is_sendable_in_opt_out_mode(self):
+        for shop in (None, _shop("NOT_SUBSCRIBED"), _shop("PENDING"), _shop(None)):
+            assert consent.decide(shop, None, mode="opt_out") == (True, "no_objection")
+
+    def test_opt_out_mode_is_the_default(self, monkeypatch):
+        monkeypatch.delenv("PROMO_CONSENT_MODE", raising=False)
+        assert consent.decide(None, None) == (True, "no_objection")
+        monkeypatch.setenv("PROMO_CONSENT_MODE", "opt_in")
         assert consent.decide(None, None) == (False, "no_consent")
-        assert consent.decide(_shop("NOT_SUBSCRIBED"), None) == (False, "no_consent")
-        assert consent.decide(_shop("PENDING"), None) == (False, "no_consent")
+        monkeypatch.setenv("PROMO_CONSENT_MODE", "garbage")
+        assert consent.decide(None, None)[0] is True
+
+    def test_explicit_optouts_block_in_both_modes(self):
+        for mode in ("opt_in", "opt_out"):
+            assert consent.decide(_shop("UNSUBSCRIBED"), None, mode=mode) == (False, "opted_out_via_shopify")
+            assert consent.decide(None, _local("opted_out", "2026-06-01T00:00:00+00:00"), mode=mode) == (False, "opted_out_via_local")
+
+    def test_alta_after_baja_makes_sendable_again(self):
+        assert consent.decide(None, _local("opted_in", "2026-07-01T00:00:00+00:00"), mode="opt_out")[0] is True
 
     def test_shopify_subscribed(self):
         assert consent.decide(_shop("SUBSCRIBED"), None) == (True, "opted_in_via_shopify")
@@ -65,6 +85,20 @@ _CUSTOMER = {"id": "gid://shopify/Customer/9", "firstName": "Esteban", "phone": 
 
 
 class TestCheck:
+    @pytest.mark.asyncio
+    async def test_unsubscribed_customer_blocked_even_in_opt_out_mode(self, redis):
+        c = {**_CUSTOMER, "smsMarketingConsent": _shop("UNSUBSCRIBED")}
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(c))):
+            out = await consent.check(order="21")
+        assert out["sendable"] is False and out["reason"] == "opted_out_via_shopify"
+
+    @pytest.mark.asyncio
+    async def test_not_subscribed_customer_with_phone_is_sendable_by_default(self, redis):
+        c = {**_CUSTOMER, "smsMarketingConsent": _shop("NOT_SUBSCRIBED")}
+        with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(c))):
+            out = await consent.check(order="21")
+        assert out["sendable"] is True and out["reason"] == "no_objection"
+
     @pytest.mark.asyncio
     async def test_order_subscribed_is_sendable(self, redis):
         with patch.object(consent, "shopify_gql", AsyncMock(return_value=_order_resp(_CUSTOMER))):
@@ -197,7 +231,7 @@ class TestListCustomers:
             rows = await consent.list_customers(limit=3, sort="top")
         assert g.await_args.args[1] == {"first": 3, "sortKey": "TOTAL_SPENT"}
         assert rows[0]["sendable"] is True and rows[0]["last_order"] == "#21" and rows[0]["last_order_tags"] == ["aniversario"]
-        assert rows[1]["sendable"] is False and rows[1]["last_order"] is None
+        assert rows[1]["sendable"] is True and rows[1]["reason"] == "no_objection" and rows[1]["last_order"] is None
         assert rows[2]["reason"] == "no_phone" and rows[2]["sendable"] is False
 
     def test_endpoint_refuses_without_api_key_configured(self, redis, monkeypatch):
