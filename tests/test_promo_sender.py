@@ -91,6 +91,19 @@ class TestConfig:
         assert sender.header_image_url("aniversario", "a1") == "https://cdn.example.com/all.jpg"
         monkeypatch.setenv("PROMO_HEADER_IMAGE_URL", "http://insecure.example.com/x.jpg")   # not https: ignored
         assert sender.header_image_url("aniversario") is None
+
+    def test_base_url_builds_the_link_from_the_template_name(self, monkeypatch):
+        monkeypatch.setenv("PROMO_IMAGE_BASE_URL", "https://bot.example.com/promo/")      # trailing slash is fine
+        assert sender.header_image_url("cumpleanos", "recordatorio_cumpleanos_v1") == \
+            "https://bot.example.com/promo/recordatorio_cumpleanos_v1.jpg"
+        monkeypatch.setenv("PROMO_IMAGE_BASE_URL", "https://bot.example.com/promo")
+        monkeypatch.setenv("PROMO_IMAGE_EXT", ".PNG")
+        assert sender.header_image_url("aniversario", "recordatorio_aniversario_v7") == \
+            "https://bot.example.com/promo/recordatorio_aniversario_v7.png"
+        monkeypatch.setenv("PROMO_IMAGE_RECORDATORIO_ANIVERSARIO_V7", "https://other.example.com/x.jpg")   # override wins
+        assert sender.header_image_url("aniversario", "recordatorio_aniversario_v7") == "https://other.example.com/x.jpg"
+        monkeypatch.setenv("PROMO_HEADER_IMAGE_URL", "https://cdn.example.com/all.jpg")
+        assert sender.header_image_url("aniversario") == "https://cdn.example.com/all.jpg"      # no template: base not used
         monkeypatch.setenv("PROMO_IMAGE_RECORDATORIO_CUMPLEANOS_V1", "https://cdn.example.com/v1.jpg")
         assert sender.header_image_url("cumpleanos", "recordatorio_cumpleanos_v1") == "https://cdn.example.com/v1.jpg"
 
@@ -328,9 +341,30 @@ class TestStatusAndLog:
         assert "525500009001" not in json.dumps(rows)
 
 
+from api.promo import router as promo_router   # noqa: E402
+
 app = FastAPI()
 app.include_router(admin.router)
+app.include_router(promo_router.public_router)
 client = TestClient(app)
+
+
+class TestImageRoute:
+    @pytest.fixture(autouse=True)
+    def images(self, tmp_path, monkeypatch):
+        (tmp_path / "recordatorio_cumpleanos_v1.jpg").write_bytes(b"\xff\xd8jpeg")
+        (tmp_path / "v7.PNG").write_bytes(b"\x89PNGdata")
+        (tmp_path / "notes.txt").write_text("nope")
+        monkeypatch.setattr(promo_router, "PROMO_IMAGE_DIR", tmp_path)
+
+    def test_serves_a_template_image_publicly_with_the_right_type(self):
+        r = client.get("/promo/recordatorio_cumpleanos_v1.jpg")           # no API key: Meta cannot log in
+        assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content == b"\xff\xd8jpeg"
+        assert client.get("/promo/v7.PNG").headers["content-type"] == "image/png"
+
+    @pytest.mark.parametrize("name", ["missing.jpg", "notes.txt", "..%2Fsecret.jpg", "a%2Fb.jpg", ".jpg", "x.jpg.exe"])
+    def test_missing_wrong_type_or_path_tricks_are_404(self, name):
+        assert client.get(f"/promo/{name}").status_code == 404
 
 
 class TestEndpoints:

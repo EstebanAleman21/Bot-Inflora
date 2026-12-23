@@ -19,7 +19,10 @@ Templates, per occasion (Meta template names, comma-separated, rotated by order 
   PROMO_TEMPLATES_CUMPLEANOS=cumple_1,cumple_2        PROMO_TEMPLATES_ANIVERSARIO=aniv_1,aniv_2
   Each template gets the buyer's first name as {{1}}. Append ":novar" for a template with no variable (cumple_6:novar).
   Templates with an IMAGE header need a public https image link. Looked up in this order, first one set wins:
-    PROMO_IMAGE_<TEMPLATE NAME IN CAPITALS>   one image per template, e.g. PROMO_IMAGE_RECORDATORIO_CUMPLEANOS_V1
+    PROMO_IMAGE_<TEMPLATE NAME IN CAPITALS>   an explicit link for one template (override)
+    PROMO_IMAGE_BASE_URL                       base link + template name + extension, e.g.
+                                               https://bot-inflora.vercel.app/promo/ -> .../promo/<template>.jpg
+                                               (extension from PROMO_IMAGE_EXT, default jpg)
     PROMO_HEADER_IMAGE_CUMPLEANOS / _ANIVERSARIO   one image per occasion
     PROMO_HEADER_IMAGE_URL                     one image for everything
   Append ":noimg" to a template name that has no image header.
@@ -110,11 +113,15 @@ def _https(url: str) -> str | None:
 
 
 def header_image_url(occasion: str, template: str | None = None) -> str | None:
-    """The image link for a template: its own variable, else its occasion's, else the shared one."""
+    """The image link for a template: explicit variable, base link + name, its occasion's, else the shared one."""
     if template:
         found = _https(os.getenv("PROMO_IMAGE_" + re.sub(r"\W", "_", template).upper(), ""))
         if found:
             return found
+        base = _https(os.getenv("PROMO_IMAGE_BASE_URL", ""))
+        if base:
+            ext = os.getenv("PROMO_IMAGE_EXT", "").strip().lstrip(".").lower() or "jpg"
+            return f"{base.rstrip('/')}/{template}.{ext}"
     return _https(os.getenv(f"PROMO_HEADER_IMAGE_{occasion.upper()}", "")) \
         or _https(os.getenv("PROMO_HEADER_IMAGE_URL", ""))
 
@@ -297,7 +304,7 @@ async def status(today: date | None = None) -> dict[str, Any]:
         for t in templates_for(o):
             if t.image and not header_image_url(o, t.name):
                 warnings.append(f"no https header image for template {t.name} (set PROMO_IMAGE_"
-                                f"{re.sub(r'\\W', '_', t.name).upper()}): Meta rejects a template with an image "
+                                f"{re.sub(r'\\W', '_', t.name).upper()} or PROMO_IMAGE_BASE_URL): Meta rejects a template with an image "
                                 f"header that is sent without one; add :noimg if it has none")
     if bad:
         warnings.append(f"{bad} entr{'y' if bad == 1 else 'ies'} in PROMO_TEST_PHONES unusable (need country code + number)")
