@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from ..common.whatsapp import send_text
-from . import optin, writeback
+from . import delivery, optin, writeback
 from .config import PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN
 
 log = logging.getLogger(__name__)
@@ -64,9 +64,14 @@ async def receive(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         value = body["entry"][0]["changes"][0]["value"]
+        if value.get("statuses"):
+            await delivery.record(value["statuses"])    # sent / delivered / read / failed (+ why)
         msg = (value.get("messages") or [None])[0]
         if msg and msg.get("type") == "text":
             await handle_inbound(msg.get("from", ""), msg["text"].get("body", ""))
+        elif msg and msg.get("type") == "button":
+            # Quick-reply button on a TEMPLATE (e.g. "Dejar de recibir") arrives as type "button".
+            await handle_inbound(msg.get("from", ""), (msg.get("button") or {}).get("text", ""))
         elif msg and msg.get("type") == "interactive":
             # Button replies (e.g. a "Dejar de recibir" quick-reply on a template).
             reply = msg["interactive"].get("button_reply") or {}
