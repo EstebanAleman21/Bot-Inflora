@@ -20,6 +20,7 @@ Redis layout
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -39,7 +40,7 @@ query PromoScheduleOrders($q: String!, $cursor: String) {
     nodes {
       id name createdAt tags phone
       billingAddress { phone }
-      shippingAddress { phone }
+      shippingAddress { phone firstName }
       customAttributes { key value }
       customer { id firstName phone smsMarketingConsent { marketingState consentUpdatedAt } }
     }
@@ -59,13 +60,22 @@ def local_today() -> date:
         return (datetime.now(timezone.utc) - timedelta(hours=6)).date()
 
 
-def pick_phone(o: dict) -> tuple[str, str]:
+def phone_fallback_enabled() -> bool:
+    """On by default: the order/billing phone stands in for a missing customer phone.
+    PROMO_PHONE_FALLBACK=off disables it. Evidence: GET /api/promo/schedule/phone-audit?month=YYYY-MM"""
+    return os.getenv("PROMO_PHONE_FALLBACK", "on").strip().lower() not in ("off", "false", "0", "no")
+
+
+def pick_phone(o: dict, fallback: bool | None = None) -> tuple[str, str]:
     """(canonical phone, source) of the BUYER, or ("", reason) with reason no_phone|recipient_phone."""
+    if fallback is None:
+        fallback = phone_fallback_enabled()
     c = o.get("customer") or {}
     ship = optin.normalize_phone((o.get("shippingAddress") or {}).get("phone") or "")
-    candidates = (("customer", c.get("phone"), False),
-                  ("order", o.get("phone"), True),
-                  ("billing", (o.get("billingAddress") or {}).get("phone"), True))
+    candidates = [("customer", c.get("phone"), False)]
+    if fallback:
+        candidates += [("order", o.get("phone"), True),
+                       ("billing", (o.get("billingAddress") or {}).get("phone"), True)]
     saw_recipient = False
     for source, raw, check_recipient in candidates:
         p = optin.normalize_phone(raw or "")
@@ -132,7 +142,8 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
     orders, truncated = await _fetch(_search_query(created_from, created_to, scan), max_pages)
 
     counts = {k: 0 for k in ("scheduled", "outside_window", "no_customer", "no_phone",
-                             "recipient_phone", "no_name", "opted_out", "duplicate_customer")}
+                             "recipient_phone", "no_name", "opted_out", "duplicate_customer",
+                             "no_phone_but_fallback_would_find_one")}
     other: dict[str, int] = {}
     candidates: list[dict] = []
 
@@ -158,6 +169,8 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         phone, phone_source = pick_phone(o)
         if not phone:
             counts[phone_source] += 1
+            if not phone_fallback_enabled() and pick_phone(o, fallback=True)[0]:
+                counts["no_phone_but_fallback_would_find_one"] += 1   # informational
             continue
         name = occasions.clean_first_name(c.get("firstName"))
         if not name:
@@ -263,3 +276,92 @@ async def cancel(order: str) -> bool:
             held = json.loads(await redis.get(mk) or "[]")
             await redis.set(mk, json.dumps([h for h in held if h["order"] != _digits(order)]), ex=800 * 86400)
     return True
+
+
+def _l4(raw: str | None) -> str | None:
+    p = optin.normalize_phone(raw or "")
+    return p[-4:] if len(p) >= 4 else None
+
+
+def _rel(stats: dict, prefix: str, a: str, b: str, c: str) -> None:
+    """Count how a field `a` relates to the buyer phone `b` and recipient phone `c`."""
+    stats[f"{prefix}_present"] += bool(a)
+    if a:
+        stats[f"{prefix}_is_buyer"] += a == b
+        stats[f"{prefix}_is_recipient"] += a == c
+        stats[f"{prefix}_is_neither"] += a != b and a != c
+
+
+async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
+                      today: date | None = None, month: str | None = None) -> dict[str, Any]:
+    """Evidence for the phone fallback, with no personal data in the output.
+
+    month="YYYY-MM": every order created that month (any occasion). Otherwise the orders behind the
+    reminders due in the next `days`. Phones are only compared with each other (booleans/counts);
+    the sample shows last 4 digits. The key test is on orders where the customer profile phone
+    (the buyer, by definition) and the shipping phone (the recipient) both exist and differ:
+    does the order/billing phone match the buyer, the recipient, or neither?
+    """
+    today = today or local_today()
+    if month:
+        import calendar
+        y, m = int(month[:4]), int(month[5:7])
+        q = (f"created_at:>={y:04d}-{m:02d}-01 "
+             f"created_at:<={y:04d}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}")
+        occasion_only = False
+    else:
+        last_send = today + timedelta(days=days)
+        d_start = occasions.add_years(today + timedelta(days=occasions.SEND_DAYS_BEFORE), -1)
+        d_end = occasions.add_years(last_send + timedelta(days=occasions.SEND_DAYS_BEFORE), -1)
+        q = _search_query(d_start - timedelta(days=CREATED_LOOKBACK_DAYS), d_end + timedelta(days=1), False)
+        occasion_only = True
+    orders, truncated = await _fetch(q, max_pages)
+
+    st: dict[str, int] = {k: 0 for k in (
+        "orders", "customer_phone", "order_phone", "billing_phone", "shipping_phone",
+        "buyer_name_equals_recipient_name",
+        "buyer_and_recipient_phones_differ",
+        "order_present", "order_is_buyer", "order_is_recipient", "order_is_neither",
+        "billing_present", "billing_is_buyer", "billing_is_recipient", "billing_is_neither",
+        "no_customer_phone",
+        "nocust_order_present", "nocust_order_is_recipient", "nocust_billing_present",
+        "nocust_billing_is_recipient", "nocust_order_equals_billing",
+        "nocust_no_fallback_phone_at_all")}
+    sample: list[dict] = []
+    for o in orders:
+        if occasion_only:
+            occ, _ = occasions.classify_tags(o["tags"])
+            attrs0 = {a["key"]: a["value"] for a in o.get("customAttributes") or []}
+            dd0, _s = occasions.delivery_date(attrs0, o["tags"], o["createdAt"])
+            if occ is None or dd0 is None or not (today <= occasions.send_date(dd0) <= today + timedelta(days=days)):
+                continue
+        c = o.get("customer") or {}
+        ship_addr = o.get("shippingAddress") or {}
+        raw = {"customer": c.get("phone"), "order": o.get("phone"),
+               "billing": (o.get("billingAddress") or {}).get("phone"), "shipping": ship_addr.get("phone")}
+        n = {k: (optin.normalize_phone(v) if v else "") for k, v in raw.items()}
+        n = {k: (v if len(v) >= 11 else "") for k, v in n.items()}
+        st["orders"] += 1
+        for k in ("customer", "order", "billing", "shipping"):
+            st[f"{k}_phone"] += bool(n[k])
+        bn, rn = occasions.normalize(c.get("firstName") or ""), occasions.normalize(ship_addr.get("firstName") or "")
+        st["buyer_name_equals_recipient_name"] += bool(bn and bn == rn)
+        if n["customer"] and n["shipping"] and n["customer"] != n["shipping"]:
+            st["buyer_and_recipient_phones_differ"] += 1
+            _rel(st, "order", n["order"], n["customer"], n["shipping"])
+            _rel(st, "billing", n["billing"], n["customer"], n["shipping"])
+        if not n["customer"]:
+            st["no_customer_phone"] += 1
+            st["nocust_order_present"] += bool(n["order"])
+            st["nocust_order_is_recipient"] += bool(n["order"] and n["order"] == n["shipping"])
+            st["nocust_billing_present"] += bool(n["billing"])
+            st["nocust_billing_is_recipient"] += bool(n["billing"] and n["billing"] == n["shipping"])
+            st["nocust_order_equals_billing"] += bool(n["order"] and n["order"] == n["billing"])
+            st["nocust_no_fallback_phone_at_all"] += not (n["order"] or n["billing"])
+        if len(sample) < limit:
+            chosen, source = pick_phone(o, fallback=True)
+            sample.append({"order": o["name"], "phones_last4": {k: _l4(v) for k, v in raw.items()},
+                           "fallback_would_pick": {"source": source, "last4": chosen[-4:]} if chosen
+                           else {"source": None, "reason": source}})
+    return {"scope": month or f"next {days} days of reminders", "truncated": truncated,
+            "orders_scanned": len(orders), "stats": st, "sample": sample}

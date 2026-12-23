@@ -7,6 +7,7 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   POST /api/promo/optins/sync-shopify    Import Shopify SMS consent (dry_run=true by default)
   GET  /api/promo/customers              Pick test data: ?limit=50&sort=recent|top (needs an API key set)
   GET  /api/promo/schedule/preview       Reminders due in the next N days (stores nothing)
+  GET  /api/promo/schedule/phone-audit   Evidence for the phone fallback: ?month=2026-11 (counts only, no personal data)
   POST /api/promo/schedule/pull          Same, and stores them as "scheduled" (sends nothing)
   GET  /api/promo/schedule               Stored reminders: ?status=scheduled|sent|cancelled
   POST /api/promo/schedule/cancel        ?order=%231001
@@ -190,3 +191,16 @@ async def cron_pull(authorization: str | None = Header(default=None)) -> dict:
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
     return {"counts": result["counts"], "stored": result["stored"], "truncated": result["truncated"]}
+
+
+@router.get("/schedule/phone-audit")
+async def schedule_phone_audit(days: int = Query(35, ge=1, le=120),
+                               month: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+                               max_pages: int = Query(10, ge=1, le=50),
+                               limit: int = Query(30, ge=1, le=100),
+                               x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    try:
+        return await schedule.phone_audit(days=days, max_pages=max_pages, limit=limit, month=month)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
