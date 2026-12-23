@@ -72,11 +72,22 @@ class TestConfig:
 
     def test_template_choice_is_stable_and_respects_novar(self, monkeypatch):
         monkeypatch.setenv("PROMO_TEMPLATES_CUMPLEANOS", "c1, c2:novar ,c3")
-        assert sender.templates_for("cumpleanos") == [("c1", True), ("c2", False), ("c3", True)]
+        assert sender.templates_for("cumpleanos") == [("c1", True, True), ("c2", False, True), ("c3", True, True)]
         assert sender.choose_template("#1007", "cumpleanos") == sender.choose_template("1007", "cumpleanos")
         picks = {sender.choose_template(f"#{n}", "cumpleanos")[0] for n in range(1000, 1060)}
         assert picks == {"c1", "c2", "c3"}
         assert sender.choose_template("#1", "aniversario") is None
+
+    def test_flags_and_header_image_settings(self, monkeypatch):
+        monkeypatch.setenv("PROMO_TEMPLATES_ANIVERSARIO", "a1:noimg:novar, a2")
+        assert sender.templates_for("aniversario") == [("a1", False, False), ("a2", True, True)]
+        monkeypatch.setenv("PROMO_HEADER_IMAGE_URL", "https://cdn.example.com/all.jpg")
+        assert sender.header_image_url("cumpleanos") == "https://cdn.example.com/all.jpg"
+        monkeypatch.setenv("PROMO_HEADER_IMAGE_CUMPLEANOS", "https://cdn.example.com/cumple.jpg")
+        assert sender.header_image_url("cumpleanos") == "https://cdn.example.com/cumple.jpg"
+        assert sender.header_image_url("aniversario") == "https://cdn.example.com/all.jpg"
+        monkeypatch.setenv("PROMO_HEADER_IMAGE_URL", "http://insecure.example.com/x.jpg")   # not https: ignored
+        assert sender.header_image_url("aniversario") is None
 
 
 class TestDryRun:
@@ -171,6 +182,22 @@ class TestLive:
         assert redis.send.await_count == 1
 
     @pytest.mark.asyncio
+    async def test_image_header_is_sent_when_configured_and_skipped_with_noimg(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_HEADER_IMAGE_URL", "https://cdn.example.com/all.jpg")
+        await seed(redis, 1)                                                          # cumpleanos: c1, has an image
+        await seed(redis, 2, occasion="aniversario")                                  # aniversario: a1:novar (image too)
+        monkeypatch.setenv("PROMO_TEMPLATES_ANIVERSARIO", "a1:novar:noimg")           # ...unless flagged
+        await sender.run(today=TODAY)
+        by_template = {c.args[1]: c.kwargs["header_image_url"] for c in redis.send.await_args_list}
+        assert by_template == {"c1": "https://cdn.example.com/all.jpg", "a1": None}
+
+    @pytest.mark.asyncio
+    async def test_no_image_link_configured_sends_no_header(self, redis):
+        await seed(redis, 1)
+        await sender.run(today=TODAY)
+        assert redis.send.await_args.kwargs["header_image_url"] is None
+
+    @pytest.mark.asyncio
     async def test_novar_template_sends_no_parameters(self, redis):
         await seed(redis, 1, occasion="aniversario")
         await sender.run(today=TODAY)
@@ -244,6 +271,21 @@ class TestLive:
         assert r["sent"] == 0 and r["skipped"] == {}
 
 
+class TestWhatsAppPayload:
+    @pytest.mark.asyncio
+    async def test_template_payload_has_header_image_then_body(self):
+        from api.common import whatsapp
+        with patch.object(whatsapp, "_wa_post", AsyncMock(return_value={})) as post:
+            await whatsapp.send_template("525500009001", "c1", "es_MX", ["Ana"],
+                                         header_image_url="https://cdn.example.com/a.jpg")
+            await whatsapp.send_template("525500009001", "c2", "es_MX")
+        with_all, bare = (c.args[0]["template"] for c in post.await_args_list)
+        assert with_all["components"] == [
+            {"type": "header", "parameters": [{"type": "image", "image": {"link": "https://cdn.example.com/a.jpg"}}]},
+            {"type": "body", "parameters": [{"type": "text", "text": "Ana"}]}]
+        assert "components" not in bare and bare["language"] == {"code": "es_MX"}
+
+
 class TestStatusAndLog:
     @pytest.mark.asyncio
     async def test_status_masks_numbers_and_warns_about_gaps(self, redis, monkeypatch):
@@ -253,6 +295,8 @@ class TestStatusAndLog:
         assert s["mode"] == "test" and s["test_phones_last4"] == ["9001"]
         assert "525500009001" not in json.dumps(s)
         assert any("aniversario" in w for w in s["warnings"]) and any("unusable" in w for w in s["warnings"])
+        assert any("header image for cumpleanos" in w for w in s["warnings"])
+        assert s["header_image_set"] == {"cumpleanos": False, "aniversario": False}
 
     @pytest.mark.asyncio
     async def test_log_records_each_attempt_with_masked_phone(self, redis, monkeypatch):
