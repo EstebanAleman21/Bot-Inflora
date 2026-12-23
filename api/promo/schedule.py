@@ -6,10 +6,9 @@ pull   : finds orders tagged "ocasion: cumpleaños|cumpleanos|aniversario" whose
          Safe to run as often as you like (idempotent). SENDS NOTHING.
 preview: same computation, stores nothing.
 
-Who gets scheduled: the order's CUSTOMER (the buyer). Their phone is taken, in order, from the
-customer profile, the order's contact phone, then the billing address. The shipping-address phone
-is the recipient's and is never used, and an order/billing phone that equals the shipping phone is
-rejected as probably the recipient's.
+Who gets scheduled: the order's CUSTOMER (the buyer). Their phone is the customer-profile phone, or
+(fallback on) the order's contact phone. Billing and shipping phones are never used: both are normally
+the recipient's (see phone-audit). Orders without a usable buyer phone are skipped and counted.
 
 Redis layout
   promo:sched:{order number}      JSON entry  {status: scheduled|sent|cancelled, ...}
@@ -61,28 +60,34 @@ def local_today() -> date:
 
 
 def phone_fallback_enabled() -> bool:
-    """On by default: the order/billing phone stands in for a missing customer phone.
+    """On by default: the order contact phone stands in for a missing customer phone.
     PROMO_PHONE_FALLBACK=off disables it. Evidence: GET /api/promo/schedule/phone-audit?month=YYYY-MM"""
     return os.getenv("PROMO_PHONE_FALLBACK", "on").strip().lower() not in ("off", "false", "0", "no")
 
 
 def pick_phone(o: dict, fallback: bool | None = None) -> tuple[str, str]:
-    """(canonical phone, source) of the BUYER, or ("", reason) with reason no_phone|recipient_phone."""
+    """(canonical phone, source) of the BUYER, or ("", reason).
+
+    Sources: the customer profile phone, then (fallback on) the order's contact phone. The order
+    phone matched the buyer in 118 of 118 comparable November orders. The billing phone is NOT used:
+    it was the recipient's in 113 of 120 comparable orders (checkout copies shipping into billing),
+    and the shipping phone is the recipient's by definition.
+    reason: no_phone | recipient_phone (order phone equal to the shipping phone).
+    """
     if fallback is None:
         fallback = phone_fallback_enabled()
     c = o.get("customer") or {}
     ship = optin.normalize_phone((o.get("shippingAddress") or {}).get("phone") or "")
-    candidates = [("customer", c.get("phone"), False)]
+    candidates = [("customer", c.get("phone"))]
     if fallback:
-        candidates += [("order", o.get("phone"), True),
-                       ("billing", (o.get("billingAddress") or {}).get("phone"), True)]
+        candidates.append(("order", o.get("phone")))
     saw_recipient = False
-    for source, raw, check_recipient in candidates:
+    for source, raw in candidates:
         p = optin.normalize_phone(raw or "")
         if len(p) < 11:
             continue
-        if check_recipient and ship and p == ship:
-            saw_recipient = True   # the fallback phone is the delivery contact, not the buyer
+        if source != "customer" and ship and p == ship:
+            saw_recipient = True   # the order phone is the delivery contact, not the buyer
             continue
         return p, source
     return "", ("recipient_phone" if saw_recipient else "no_phone")
@@ -207,10 +212,9 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         entries.append(e)
     counts["scheduled"] = len(entries)
     entries.sort(key=lambda e: (e["send_date"], e["order"]))
-    for src in ("customer", "order", "billing"):
+    for src in ("customer", "order"):
         counts[f"phone_from_{src}"] = sum(e["phone_source"] == src for e in entries)
     order_lists = {"phone_from_order": [e["order"] for e in entries if e["phone_source"] == "order"],
-                   "phone_from_billing": [e["order"] for e in entries if e["phone_source"] == "billing"],
                    **phone_orders}
     return {"today": today.isoformat(), "days": days, "scan": scan, "scanned_orders": len(orders),
             "truncated": truncated, "counts": counts, "orders": order_lists,
@@ -383,12 +387,12 @@ async def phone_audit(days: int = 35, max_pages: int = 10, limit: int = 30,
             st["nocust_billing_present"] += bool(n["billing"])
             st["nocust_billing_is_recipient"] += bool(n["billing"] and n["billing"] == n["shipping"])
             st["nocust_order_equals_billing"] += bool(n["order"] and n["order"] == n["billing"])
-            st["nocust_no_fallback_phone_at_all"] += not (n["order"] or n["billing"])
+            st["nocust_no_fallback_phone_at_all"] += not n["order"]
             if n["order"] and n["order"] == n["shipping"]:
                 note("no_customer_phone_order_phone_is_recipient", o["name"])
             elif n["order"]:
                 note("no_customer_phone_order_phone_present", o["name"])
-            if not (n["order"] or n["billing"]):
+            if not n["order"]:
                 note("no_customer_phone_and_nothing_to_fall_back_on", o["name"])
         if len(sample) < limit:
             chosen, source = pick_phone(o, fallback=True)
