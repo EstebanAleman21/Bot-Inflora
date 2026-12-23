@@ -6,6 +6,11 @@ ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders
   POST /api/promo/optins                 Record consent for phones you already have consent for
   POST /api/promo/optins/sync-shopify    Import Shopify SMS consent (dry_run=true by default)
   GET  /api/promo/customers              Pick test data: ?limit=50&sort=recent|top (needs an API key set)
+  GET  /api/promo/schedule/preview       Reminders due in the next N days (stores nothing)
+  POST /api/promo/schedule/pull          Same, and stores them as "scheduled" (sends nothing)
+  GET  /api/promo/schedule               Stored reminders: ?status=scheduled|sent|cancelled
+  POST /api/promo/schedule/cancel        ?order=%2314160
+  GET  /api/promo/cron/pull              For Vercel Cron: Authorization: Bearer $CRON_SECRET
   GET  /api/promo/order                  Inspect one order's tags/attributes/items: ?order=%231001
   GET  /api/promo/consent                Live check: ?order=%2321 | ?customer_id=gid://... | ?phone=...
   POST /api/promo/optins/retry-writeback Retry Shopify opt-outs that failed earlier
@@ -19,7 +24,7 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..common.redis_client import get_redis
-from . import consent, optin, order_lookup, shopify_sync, writeback
+from . import consent, optin, order_lookup, schedule, shopify_sync, writeback
 
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
@@ -129,3 +134,59 @@ async def get_order(order: str, x_api_key: str | None = Header(default=None)) ->
     if found is None:
         raise HTTPException(status_code=404, detail="Order not found")
     return found
+
+
+@router.get("/schedule/preview")
+async def schedule_preview(days: int = Query(35, ge=1, le=120), scan: bool = False,
+                           max_pages: int = Query(10, ge=1, le=50),
+                           x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    try:
+        result = await schedule.build(days=days, scan=scan, max_pages=max_pages)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    result["entries"] = [schedule._public(e) for e in result["entries"]]
+    return result
+
+
+@router.post("/schedule/pull")
+async def schedule_pull(days: int = Query(35, ge=1, le=120), scan: bool = False,
+                        max_pages: int = Query(10, ge=1, le=50),
+                        x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    try:
+        return await schedule.pull(days=days, scan=scan, max_pages=max_pages)
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@router.get("/schedule")
+async def schedule_list(status: Literal["scheduled", "sent", "cancelled"] | None = None,
+                        limit: int = Query(100, ge=1, le=500),
+                        x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    entries = await schedule.list_stored(status=status, limit=limit)
+    return {"count": len(entries), "entries": entries}
+
+
+@router.post("/schedule/cancel")
+async def schedule_cancel(order: str, x_api_key: str | None = Header(default=None)) -> dict:
+    _require_key(x_api_key)
+    if not await schedule.cancel(order):
+        raise HTTPException(status_code=404, detail="No scheduled reminder for that order")
+    return {"cancelled": order}
+
+
+@router.get("/cron/pull")
+async def cron_pull(authorization: str | None = Header(default=None)) -> dict:
+    """Vercel Cron sends `Authorization: Bearer $CRON_SECRET`. Disabled until CRON_SECRET is set."""
+    secret = os.getenv("CRON_SECRET", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="Set CRON_SECRET to enable the cron endpoint")
+    if authorization != f"Bearer {secret}":
+        raise HTTPException(status_code=401, detail="Invalid cron secret")
+    try:
+        result = await schedule.pull()
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"counts": result["counts"], "stored": result["stored"], "truncated": result["truncated"]}
