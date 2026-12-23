@@ -40,10 +40,20 @@ class TestOccasions:
         assert occasions.send_date(date(2024, 2, 29)) == date(2025, 2, 25)   # Feb 29 -> Feb 28
 
     def test_clean_first_name(self):
-        assert occasions.clean_first_name("JUAN GERARDO") == "Juan Gerardo"
+        assert occasions.clean_first_name("JUAN GERARDO") == "Juan"
         assert occasions.clean_first_name("pablo") == "Pablo"
-        assert occasions.clean_first_name("María José") == "María José"
+        assert occasions.clean_first_name("María José") == "María"
+        assert occasions.clean_first_name("Rogelio (hijo)") == "Rogelio"
+        assert occasions.clean_first_name("Evangelina Hauser") == "Evangelina"
+        assert occasions.clean_first_name("Sra. Cordelia") == "Cordelia"
+        assert occasions.clean_first_name("DR. juan") == "Juan"
+        assert occasions.clean_first_name("(hijo)") is None
         assert occasions.clean_first_name("  ") is None and occasions.clean_first_name(None) is None
+
+    def test_order_with_several_ocasion_tags(self):
+        assert occasions.classify_tags(["ocasion: bride", "ocasion: aniversario"]) == ("aniversario", ["bride"])
+        assert occasions.classify_tags(["ocasion: bride"]) == (None, ["bride"])
+        assert occasions.classify_tags(["Mismo dia"]) == (None, [])
 
 
 def order(num, tags, date_attr="2026-01-03", phone="+525500005551", name="Test", cid=1, created="2026-01-02T22:49:54Z",
@@ -81,8 +91,8 @@ class TestBuild:
 
     @pytest.mark.asyncio
     async def test_both_spellings_and_both_occasions(self, redis):
-        nodes = [order(1, ["ocasion: cumpleaños"], cid=1), order(2, ["ocasion: cumpleanos"], cid=2),
-                 order(3, ["ocasion: aniversario"], cid=3), order(4, ["ocasion: otro"], cid=4)]
+        nodes = [order(1, ["ocasion: cumpleaños"], cid=1, phone="+525500005551"), order(2, ["ocasion: cumpleanos"], cid=2, phone="+525500005552"),
+                 order(3, ["ocasion: aniversario"], cid=3, phone="+525500005553"), order(4, ["ocasion: otro"], cid=4, phone="+525500005554")]
         with gql(nodes):
             r = await schedule.build(today=TODAY, scan=True)
         assert sorted(e["occasion"] for e in r["entries"]) == ["aniversario", "cumpleanos", "cumpleanos"]
@@ -132,6 +142,28 @@ class TestBuild:
         with gql(nodes):
             r = await schedule.build(today=TODAY)
         assert [e["order"] for e in r["entries"]] == ["#1", "#3"] and r["counts"]["duplicate_customer"] == 1
+
+    @pytest.mark.asyncio
+    async def test_order_with_extra_ocasion_tag_is_still_scheduled(self, redis):
+        with gql([order(1, ["ocasion: bride", "ocasion: aniversario"])]):
+            r = await schedule.build(today=TODAY)
+        assert r["counts"]["scheduled"] == 1 and r["entries"][0]["occasion"] == "aniversario"
+
+    @pytest.mark.asyncio
+    async def test_same_phone_on_two_profiles_gets_one_reminder(self, redis):
+        nodes = [order(1, ["ocasion: cumpleaños"], phone="+525500006507", cid=1, name="Mavis", date_attr="2026-01-10"),
+                 order(2, ["ocasion: cumpleaños"], phone="525500006507", cid=2, name="Valeria", date_attr="2026-01-26")]
+        with gql(nodes):
+            r = await schedule.build(today=TODAY)
+        assert [e["order"] for e in r["entries"]] == ["#1"] and r["counts"]["duplicate_customer"] == 1
+
+    @pytest.mark.asyncio
+    async def test_same_phone_is_deduped_across_runs_too(self, redis):
+        with gql([order(1, ["ocasion: cumpleaños"], phone="+525500006507", cid=1, date_attr="2026-01-03")]):
+            await schedule.pull(today=TODAY)
+        with gql([order(2, ["ocasion: cumpleaños"], phone="+525500006507", cid=2, date_attr="2026-01-06")]):
+            r = await schedule.pull(today=date(2026, 12, 29))
+        assert r["stored"]["duplicate_of_earlier_run"] == 1
 
     @pytest.mark.asyncio
     async def test_truncated_and_errors(self, redis):

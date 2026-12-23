@@ -36,6 +36,26 @@ def occasion_value(tags: list[str]) -> str | None:
     return None
 
 
+def occasion_values(tags: list[str]) -> list[str]:
+    """Every "ocasion: <value>" in the tags (an order can carry more than one)."""
+    out = []
+    for tag in tags or []:
+        t = normalize(tag)
+        if t.startswith("ocasion") and ":" in t:
+            out.append(t.split(":", 1)[1].strip())
+    return out
+
+
+def classify_tags(tags: list[str]) -> tuple[str | None, list[str]]:
+    """(occasion, unrecognised values). The first recognised occasion wins."""
+    values = occasion_values(tags)
+    for v in values:
+        occ = classify(v)
+        if occ:
+            return occ, [x for x in values if not classify(x)]
+    return None, values
+
+
 def classify(value: str | None) -> str | None:
     """Map a normalised occasion value to CUMPLEANOS / ANIVERSARIO, else None."""
     if not value:
@@ -83,9 +103,19 @@ def send_date(delivery: date) -> date:
     return add_years(delivery, 1) - timedelta(days=SEND_DAYS_BEFORE)
 
 
+_TITLES = frozenset({"sr", "sra", "srta", "dr", "dra", "lic", "ing", "arq", "mtro", "mtra", "don", "dona"})
+
+
 def clean_first_name(raw: str | None) -> str | None:
-    """Fix ALL CAPS / all lowercase names; None when empty."""
-    n = re.sub(r"\s+", " ", (raw or "").strip())
-    if not n:
+    """Greeting name: drops "(notes)" and titles, keeps the first word, fixes CAPS/lowercase.
+
+    "Rogelio (hijo)" -> "Rogelio", "Evangelina Hauser" -> "Evangelina", "Sra. Ana" -> "Ana".
+    """
+    n = re.sub(r"\([^)]*\)", " ", raw or "")
+    words = [w for w in re.split(r"\s+", n.strip()) if w]
+    while words and normalize(words[0]).rstrip(".") in _TITLES:
+        words.pop(0)
+    word = re.sub(r"[^\w'\-]", "", words[0]) if words else ""
+    if not word:
         return None
-    return n.title() if (n.isupper() or n.islower()) else n
+    return word.title() if (word.isupper() or word.islower()) else word

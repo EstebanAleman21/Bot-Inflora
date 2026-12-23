@@ -12,7 +12,7 @@ customer profile. The shipping-address phone is the recipient's and is never use
 Redis layout
   promo:sched:{order number}      JSON entry  {status: scheduled|sent|cancelled, ...}
   promo:sched:index               zset  member = order number, score = send date (UTC midnight)
-  promo:sched:cust:{cid}:{occasion}   JSON [{"order","send"}]: a buyer gets at most one reminder per
+  promo:sched:cust:{cid|phone:N}:{occasion}   JSON [{"order","send"}]: a buyer gets at most one reminder per
                                       occasion within DEDUPE_DAYS (works across the new-year boundary)
 """
 from __future__ import annotations
@@ -55,8 +55,10 @@ def local_today() -> date:
         return (datetime.now(timezone.utc) - timedelta(hours=6)).date()
 
 
-def _marker_key(e: dict) -> str:
-    return f"{MARKER}{e['customer_id'].rsplit('/', 1)[-1]}:{e['occasion']}"
+def _marker_keys(e: dict) -> list[str]:
+    """Buyer identity markers: the customer profile AND the phone number."""
+    return [f"{MARKER}{e['customer_id'].rsplit('/', 1)[-1]}:{e['occasion']}",
+            f"{MARKER}phone:{e['phone']}:{e['occasion']}"]
 
 
 def _digits(order_name: str) -> str:
@@ -112,11 +114,10 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
     candidates: list[dict] = []
 
     for o in orders:
-        value = occasions.occasion_value(o["tags"])
-        occasion = occasions.classify(value)
+        occasion, unknown = occasions.classify_tags(o["tags"])
         if occasion is None:
-            if value:
-                other[value] = other.get(value, 0) + 1
+            for v in unknown:
+                other[v] = other.get(v, 0) + 1
             continue
         attrs = {a["key"]: a["value"] for a in o.get("customAttributes") or []}
         dd, dd_src = occasions.delivery_date(attrs, o["tags"], o["createdAt"])
@@ -151,15 +152,17 @@ async def build(days: int = 35, scan: bool = False, max_pages: int = 10,
         })
 
     candidates.sort(key=lambda e: (e["send_date"], e["order"]))
-    kept: dict[tuple[str, str], list[date]] = {}
+    kept: dict[tuple[str, str, str], list[date]] = {}
     entries: list[dict] = []
     for e in candidates:
-        key = (e["customer_id"], e["occasion"])
+        # same buyer, whether found by customer profile or by phone number
+        keys = [("cust", e["customer_id"], e["occasion"]), ("phone", e["phone"], e["occasion"])]
         sd = date.fromisoformat(e["send_date"])
-        if any(abs((sd - other).days) <= DEDUPE_DAYS for other in kept.get(key, [])):
+        if any(abs((sd - other).days) <= DEDUPE_DAYS for k in keys for other in kept.get(k, [])):
             counts["duplicate_customer"] += 1
             continue
-        kept.setdefault(key, []).append(sd)
+        for k in keys:
+            kept.setdefault(k, []).append(sd)
         entries.append(e)
     counts["scheduled"] = len(entries)
     entries.sort(key=lambda e: (e["send_date"], e["order"]))
@@ -186,15 +189,18 @@ async def pull(days: int = 35, scan: bool = False, max_pages: int = 10,
         if existing and json.loads(existing)["status"] != "scheduled":
             kept += 1
             continue
-        marker = _marker_key(e)
-        held = json.loads(await redis.get(marker) or "[]")
         sd = date.fromisoformat(e["send_date"])
-        others = [h for h in held if h["order"] != order]
-        if any(abs((sd - date.fromisoformat(h["send"])).days) <= DEDUPE_DAYS for h in others):
-            dup += 1   # another order of the same buyer already holds a reminder around that time
+        held_by_marker = {}
+        for mk in _marker_keys(e):
+            held = json.loads(await redis.get(mk) or "[]")
+            held_by_marker[mk] = [h for h in held if h["order"] != order]
+        if any(abs((sd - date.fromisoformat(h["send"])).days) <= DEDUPE_DAYS
+               for others in held_by_marker.values() for h in others):
+            dup += 1   # the same buyer (profile or phone) already holds a reminder around that time
             continue
-        await redis.set(marker, json.dumps(others + [{"order": order, "send": e["send_date"]}]),
-                        ex=800 * 86400)
+        for mk, others in held_by_marker.items():
+            await redis.set(mk, json.dumps(others + [{"order": order, "send": e["send_date"]}]),
+                            ex=800 * 86400)
         await redis.set(ENTRY + order, json.dumps(e))
         await redis.zadd(INDEX, {order: _score(date.fromisoformat(e["send_date"]))})
         saved += 1
@@ -230,7 +236,7 @@ async def cancel(order: str) -> bool:
         e["status"] = "cancelled"
         await redis.set(key, json.dumps(e))
         # free the buyer's slot so another order of theirs can take the reminder
-        mk = _marker_key(e)
-        held = json.loads(await redis.get(mk) or "[]")
-        await redis.set(mk, json.dumps([h for h in held if h["order"] != _digits(order)]), ex=800 * 86400)
+        for mk in _marker_keys(e):
+            held = json.loads(await redis.get(mk) or "[]")
+            await redis.set(mk, json.dumps([h for h in held if h["order"] != _digits(order)]), ex=800 * 86400)
     return True
