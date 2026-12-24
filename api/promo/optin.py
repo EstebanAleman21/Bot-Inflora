@@ -54,7 +54,7 @@ def parse_keyword(text: str) -> Literal["optin", "optout"] | None:
     t = "".join(c for c in t if unicodedata.category(c) != "Mn")
     t = re.sub(r"[^\w\s]", "", t).strip()
     t = re.sub(r"\s+", " ", t)
-    if t in _OPTOUT_WORDS:
+    if t in _OPTOUT_WORDS or t.startswith("dejar de recibir"):   # incl. the template button "Dejar de recibir mensajes"
         return "optout"
     if t in _OPTIN_WORDS:
         return "optin"
