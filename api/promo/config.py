@@ -21,3 +21,23 @@ PREFIX = "promo:"
 def consent_mode() -> str:
     mode = os.getenv("PROMO_CONSENT_MODE", "opt_out").strip().lower()
     return mode if mode in ("opt_in", "opt_out") else "opt_out"
+
+
+# What the bot does with a customer's message that is not BAJA/ALTA/the opt-out button:
+#   "redirect" (default): one short reply (at most once a day per person) pointing to the orders number
+#   "silent"            : no reply
+#   "help"              : the old "Escribe ALTA / BAJA" text, every time
+# BAJA/STOP words and the template's opt-out button are always honoured, whatever this is set to.
+def free_text_mode() -> str:
+    mode = os.getenv("PROMO_FREE_TEXT_REPLY", "redirect").strip().lower()
+    return mode if mode in ("redirect", "silent", "help") else "redirect"
+
+
+def orders_phone() -> str:
+    """Public number where customers can place orders (digits with country code, no +)."""
+    return "".join(c for c in os.getenv("PROMO_ORDERS_PHONE", "528133877444") if c.isdigit())
+
+
+def orders_phone_display() -> str:
+    p = orders_phone()
+    return f"+52 {p[2:4]} {p[4:8]} {p[8:]}" if p.startswith("52") and len(p) == 12 else f"+{p}"

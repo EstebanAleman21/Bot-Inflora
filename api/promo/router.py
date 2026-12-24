@@ -17,7 +17,9 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from ..common.whatsapp import send_text
 from . import delivery, optin, writeback
-from .config import PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN
+from ..common.redis_client import get_redis
+from .config import (PREFIX, PROMO_WA_API_URL, PROMO_WA_TOKEN, PROMO_WA_VERIFY_TOKEN, free_text_mode,
+                     orders_phone, orders_phone_display)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/promo", tags=["promo"])
@@ -34,6 +36,15 @@ MSG_OPTED_IN = "¡Gracias! Te enviaremos promociones de INFLORA. Escribe *BAJA* 
 MSG_HELP = "Escribe *ALTA* para recibir promociones de INFLORA o *BAJA* para dejar de recibirlas."
 
 
+REDIRECT_KEY = PREFIX + "redirect:"        # {phone}: set for 24 h after the orders-number reply
+_OTHER_TYPES = frozenset({"image", "audio", "video", "document", "sticker", "location", "contacts"})
+
+
+def msg_redirect() -> str:
+    return (f"Este número solo envía avisos de INFLORA y no atiende pedidos. 🌸 "
+            f"Para pedidos escríbenos al {orders_phone_display()}: https://wa.me/{orders_phone()}")
+
+
 async def _reply(phone: str, body: str) -> None:
     await send_text(phone, body, url=PROMO_WA_API_URL, token=PROMO_WA_TOKEN)
 
@@ -47,7 +58,20 @@ async def handle_inbound(phone: str, text: str) -> None:
         await optin.record_optin(phone, "whatsapp_keyword")
         await _reply(phone, MSG_OPTED_IN)
     else:
+        await handle_other(phone)
+
+
+async def handle_other(phone: str) -> None:
+    """A message that is not an opt-in/opt-out request (see config.free_text_mode)."""
+    mode = free_text_mode()
+    if mode == "silent":
+        return
+    if mode == "help":
         await _reply(phone, MSG_HELP)
+        return
+    # redirect: once per person per day, so a chatty customer (or another bot) cannot get a stream of replies
+    if await get_redis().set(REDIRECT_KEY + optin.normalize_phone(phone), "1", ex=86400, nx=True):
+        await _reply(phone, msg_redirect())
 
 
 @router.get("/webhook")
@@ -72,6 +96,8 @@ async def receive(request: Request) -> JSONResponse:
         elif msg and msg.get("type") == "button":
             # Quick-reply button on a TEMPLATE (e.g. "Dejar de recibir") arrives as type "button".
             await handle_inbound(msg.get("from", ""), (msg.get("button") or {}).get("text", ""))
+        elif msg and msg.get("type") in _OTHER_TYPES:
+            await handle_other(msg.get("from", ""))       # photos, voice notes, etc. (not reactions)
         elif msg and msg.get("type") == "interactive":
             # Button replies (e.g. a "Dejar de recibir" quick-reply on a template).
             reply = msg["interactive"].get("button_reply") or {}
