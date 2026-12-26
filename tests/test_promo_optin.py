@@ -64,7 +64,8 @@ def redis():
 
 
 class TestKeywords:
-    @pytest.mark.parametrize("t", ["STOP", " stop ", "Baja", "BAJA!", "no más", "dejar de recibir"])
+    @pytest.mark.parametrize("t", ["STOP", " stop ", "Baja", "BAJA!", "no más", "dejar de recibir",
+                                   "Dejar de recibir mensajes", "dejar de recibir promociones.", "DEJAR DE RECIBIR MENSAJES"])
     def test_optout(self, t):
         assert optin.parse_keyword(t) == "optout"
 
@@ -153,7 +154,8 @@ class TestWebhook:
             client.post("/api/promo/webhook", json=_msg("5218112345678", "alta"))
         assert '"status": "opted_in"' in redis.kv[optin.OPTIN_KEY + "528112345678"]
 
-    def test_other_text_changes_nothing_and_sends_help(self, redis):
+    def test_other_text_changes_nothing_and_sends_help_when_configured(self, redis, monkeypatch):
+        monkeypatch.setenv("PROMO_FREE_TEXT_REPLY", "help")      # the default is "redirect" (tests/test_promo_freetext.py)
         send = AsyncMock()
         with patch.object(promo_router_mod, "send_text", send):
             client.post("/api/promo/webhook", json=_msg("5218112345678", "hola"))
