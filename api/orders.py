@@ -14,7 +14,8 @@ Endpoints
 
 New environment variables (also listed in .env.example):
   SHOPIFY_WEBHOOK_SECRET   HMAC-SHA256 secret set in Shopify webhook config
-  ORDERS_API_KEY           Optional X-API-Key header secret (auth disabled if unset)
+  ORDERS_API_KEY           Optional X-API-Key header secret for scripts
+  AUTH_REQUIRED            "on" = orders need an admin/manager login (or the API key)
   ORDERS_CORS_ORIGINS      Comma-separated allowed CORS origins (added in webhook.py)
   ORDERS_WINDOW_DAYS       Days of history to fetch/serve (default 30)
 """
@@ -30,8 +31,10 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
+
+from .auth.deps import User, guard
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +85,7 @@ BoardStatus = Literal["nuevo", "preparando", "listo", "en_camino", "entregado", 
 class HistoryEntry(BaseModel):
     status: BoardStatus
     at: str
+    by: Optional[str] = None   # username; None = Shopify, a script, or before logins
 
 
 class ItemState(BaseModel):
@@ -100,6 +104,7 @@ class BoardState(BaseModel):
     dismissed: bool
     internal_notes: str
     updated_at: str
+    updated_by: Optional[str] = None   # username of whoever last changed the board
     history: list[HistoryEntry]
     line_pos: Optional[float] = None   # position in the "Fila" (next-up line); None = not in line, lower = sooner
     items: dict[str, ItemState] = {}   # per-item status/Fila; empty = every item follows the order status
@@ -457,6 +462,7 @@ async def _upsert_node(node: dict) -> None:
         order.board = order.board.model_copy(update={
             "status": "cancelado",
             "updated_at": now,
+            "updated_by": None,
             "history": list(order.board.history) + [HistoryEntry(status="cancelado", at=now)],
         })
     await _save_order(order)
@@ -594,13 +600,11 @@ def _apply_overrides(order: Order, ov: dict) -> Order:
 
 
 # ---------------------------------------------------------------------------
-# Auth helper
+# Auth
 # ---------------------------------------------------------------------------
 
-def _require_api_key(x_api_key: str | None) -> None:
-    """Raise 401 if ORDERS_API_KEY is set and the header does not match."""
-    if ORDERS_API_KEY and x_api_key != ORDERS_API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+# Admins and managers, or ORDERS_API_KEY for scripts. See api/auth/deps.py (AUTH_REQUIRED).
+_orders_access = guard("admin", "manager", api_key=lambda: ORDERS_API_KEY)
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +617,7 @@ router = APIRouter(tags=["orders-board"])
 @router.get("/orders", response_model=list[Order])
 async def list_orders(
     sync: bool = False,
-    x_api_key: str | None = Header(default=None),
+    user: User | None = Depends(_orders_access),
 ) -> list[Order]:
     """
     Return all orders within the configured window (default 30 days), newest first.
@@ -622,7 +626,6 @@ async def list_orders(
     every 5 minutes (so opening or polling the board catches orders a webhook missed).
     ?sync=true (the Refresh button) forces the sync right now.
     """
-    _require_api_key(x_api_key)
     await _sync_recent(force=sync)
     return await _list_orders()
 
@@ -631,7 +634,7 @@ async def list_orders(
 async def patch_order(
     order_id: str,
     patch: OrderPatch,
-    x_api_key: str | None = Header(default=None),
+    user: User | None = Depends(_orders_access),
 ) -> Order:
     """
     Partially update an order.
@@ -642,7 +645,6 @@ async def patch_order(
                    written to Shopify from this endpoint.
     board.updated_at is always set to now.
     """
-    _require_api_key(x_api_key)
 
     if patch.board and patch.board.status and patch.board.status not in VALID_STATUSES:
         raise HTTPException(status_code=422, detail=f"Invalid status: {patch.board.status!r}")
@@ -652,6 +654,7 @@ async def patch_order(
         raise HTTPException(status_code=404, detail="Order not found")
 
     now = datetime.now(timezone.utc).isoformat()
+    actor = user.username if user else None
 
     # -- Board: shallow merge + history -----------------------------------
     if patch.board is not None:
@@ -686,7 +689,7 @@ async def patch_order(
 
         new_history = list(order.board.history)
         if new_status != order.board.status:
-            new_history.append(HistoryEntry(status=new_status, at=now))
+            new_history.append(HistoryEntry(status=new_status, at=now, by=actor))
 
         order.board = BoardState(
             status=new_status,
@@ -697,6 +700,7 @@ async def patch_order(
                 else order.board.internal_notes
             ),
             updated_at=now,
+            updated_by=actor,
             history=new_history,
             line_pos=(
                 (None if bp.line_pos < 0 else bp.line_pos)
@@ -712,7 +716,7 @@ async def patch_order(
         )
     else:
         # spec: always set updated_at
-        order.board = order.board.model_copy(update={"updated_at": now})
+        order.board = order.board.model_copy(update={"updated_at": now, "updated_by": actor})
 
     # -- Delivery fields: saved locally only (never sent to Shopify) -------
     ov = await _load_overrides(order_id)
@@ -822,6 +826,7 @@ async def shopify_order_webhook(request: Request) -> Response:
         order.board = order.board.model_copy(update={
             "status": "cancelado",
             "updated_at": now,
+            "updated_by": None,
             "history": new_history,
         })
 
@@ -833,13 +838,12 @@ async def shopify_order_webhook(request: Request) -> Response:
 @router.post("/orders/backfill")
 async def trigger_backfill(
     force: bool = False,
-    x_api_key: str | None = Header(default=None),
+    user: User | None = Depends(_orders_access),
 ) -> dict[str, int]:
     """
     Trigger a Shopify → Redis sync manually.
     Use ?force=true to bypass the 30-min cooldown lock.
     """
-    _require_api_key(x_api_key)
     upserted = await _backfill_orders(force=force)
     return {"upserted": upserted}
 

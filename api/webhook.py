@@ -25,7 +25,7 @@ from datetime import date, timedelta
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request, Response, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from upstash_redis.asyncio import Redis
@@ -2485,6 +2485,8 @@ from .auth.router import router as _auth_router  # noqa: E402
 
 app.include_router(_auth_router)
 
+from .auth.deps import guard as _guard  # noqa: E402
+
 from .promo.router import public_router as _promo_public_router  # noqa: E402
 from .promo.router import router as _promo_router  # noqa: E402
 
@@ -2494,6 +2496,10 @@ app.include_router(_promo_public_router)
 from .promo.admin import router as _promo_admin_router  # noqa: E402
 
 app.include_router(_promo_admin_router)
+
+
+# Debug routes return store data: admins only once AUTH_REQUIRED is on.
+_DEBUG_ACCESS = [Depends(_guard("admin"))]
 
 
 @app.get("/api/health")
@@ -2541,7 +2547,7 @@ async def health(check: str = "") -> JSONResponse:
     return JSONResponse(result)
 
 
-@app.get("/api/debug/order")
+@app.get("/api/debug/order", dependencies=_DEBUG_ACCESS)
 async def debug_order(name: str = "") -> JSONResponse:
     """
     Temporary debug endpoint — fetch a Shopify order by name and return its raw structure.
@@ -2589,7 +2595,7 @@ async def debug_order(name: str = "") -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
-@app.get("/api/debug/shipping")
+@app.get("/api/debug/shipping", dependencies=_DEBUG_ACCESS)
 async def debug_shipping(zip: str = "", city: str = "San Pedro Garza García") -> JSONResponse:
     """
     Debug endpoint — returns all shipping rates Shopify/Scrollengine calculates
@@ -2619,7 +2625,7 @@ async def debug_shipping(zip: str = "", city: str = "San Pedro Garza García") -
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
-@app.get("/api/debug/delivery")
+@app.get("/api/debug/delivery", dependencies=_DEBUG_ACCESS)
 async def debug_delivery() -> JSONResponse:
     """
     Debug endpoint — fetches all Shopify delivery profiles with zones and rates.

@@ -299,11 +299,12 @@ class TestShopifyMapping:
 
 class TestStatusHistory:
     def _patch_order(self, order: Order, patch_body: dict) -> dict:
-        """Call PATCH /orders/{id} with mocked Redis and Shopify."""
+        """Call PATCH /orders/{id} with mocked Redis."""
         with (
             patch("api.orders._load_order", new=AsyncMock(return_value=order)),
             patch("api.orders._save_order", new=AsyncMock()),
-            patch("api.orders._push_to_shopify", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._save_overrides", new=AsyncMock()),
         ):
             resp = client.patch(
                 f"/orders/{order.id}",
@@ -387,7 +388,8 @@ class TestShallowBoardMerge:
         with (
             patch("api.orders._load_order", new=AsyncMock(return_value=order)),
             patch("api.orders._save_order", new=AsyncMock()),
-            patch("api.orders._push_to_shopify", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._save_overrides", new=AsyncMock()),
         ):
             resp = client.patch(f"/orders/{order.id}", json=patch_body)
         assert resp.status_code == 200, resp.text
@@ -454,7 +456,8 @@ class TestWholesaleReplacement:
         with (
             patch("api.orders._load_order", new=AsyncMock(return_value=order)),
             patch("api.orders._save_order", new=AsyncMock()),
-            patch("api.orders._push_to_shopify", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._save_overrides", new=AsyncMock()),
         ):
             resp = client.patch(f"/orders/{order.id}", json=patch_body)
         assert resp.status_code == 200, resp.text
@@ -502,43 +505,26 @@ class TestWholesaleReplacement:
         result = self._patch_order(order, {"note": "new customer note"})
         assert result["note"] == "new customer note"
 
-    def test_shopify_push_called_on_shipping_change(self):
+    def _saved_overrides(self, body: dict) -> AsyncMock:
         order = _make_order()
-        mock_push = AsyncMock()
+        save = AsyncMock()
         with (
             patch("api.orders._load_order", new=AsyncMock(return_value=order)),
             patch("api.orders._save_order", new=AsyncMock()),
-            patch("api.orders._push_to_shopify", new=mock_push),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._save_overrides", new=save),
         ):
-            resp = client.patch(
-                f"/orders/{order.id}",
-                json={
-                    "shipping_address": {
-                        "name": "X",
-                        "address1": "Y",
-                        "city": "Z",
-                        "province": "W",
-                        "phone": "",
-                    }
-                },
-            )
-        assert resp.status_code == 200
-        mock_push.assert_called_once()
+            assert client.patch(f"/orders/{order.id}", json=body).status_code == 200
+        return save
 
-    def test_shopify_push_not_called_on_board_only_change(self):
-        order = _make_order()
-        mock_push = AsyncMock()
-        with (
-            patch("api.orders._load_order", new=AsyncMock(return_value=order)),
-            patch("api.orders._save_order", new=AsyncMock()),
-            patch("api.orders._push_to_shopify", new=mock_push),
-        ):
-            resp = client.patch(
-                f"/orders/{order.id}",
-                json={"board": {"status": "preparando"}},
-            )
-        assert resp.status_code == 200
-        mock_push.assert_not_called()
+    def test_shipping_change_is_saved_as_a_local_override(self):
+        address = {"name": "X", "address1": "Y", "city": "Z", "province": "W", "phone": ""}
+        save = self._saved_overrides({"shipping_address": address})
+        save.assert_called_once()
+        assert save.call_args.args[1]["shipping_address"]["address1"] == "Y"
+
+    def test_board_only_change_saves_no_override(self):
+        self._saved_overrides({"board": {"status": "preparando"}}).assert_not_called()
 
 
 # ===========================================================================
@@ -560,6 +546,8 @@ class TestWebhookHmac:
             patch("api.orders.SHOPIFY_WEBHOOK_SECRET", self._SECRET),
             patch("api.orders._load_order", new=AsyncMock(return_value=None)),
             patch("api.orders._save_order", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._enrich_line_images", new=AsyncMock()),
         ):
             return client.post(
                 "/webhooks/shopify/orders",
@@ -615,6 +603,8 @@ class TestWebhookHmac:
             patch("api.orders.SHOPIFY_WEBHOOK_SECRET", ""),
             patch("api.orders._load_order", new=AsyncMock(return_value=None)),
             patch("api.orders._save_order", new=AsyncMock()),
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._enrich_line_images", new=AsyncMock()),
         ):
             resp = client.post(
                 "/webhooks/shopify/orders",
@@ -633,6 +623,8 @@ class TestWebhookHmac:
             patch("api.orders.SHOPIFY_WEBHOOK_SECRET", self._SECRET),
             patch("api.orders._load_order", new=AsyncMock(return_value=None)),
             patch("api.orders._save_order", new=AsyncMock()) as mock_save,
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._enrich_line_images", new=AsyncMock()),
         ):
             resp = client.post(
                 "/webhooks/shopify/orders",
@@ -665,6 +657,8 @@ class TestWebhookHmac:
             patch("api.orders.SHOPIFY_WEBHOOK_SECRET", self._SECRET),
             patch("api.orders._load_order", new=AsyncMock(return_value=existing)),
             patch("api.orders._save_order", new=AsyncMock()) as mock_save,
+            patch("api.orders._load_overrides", new=AsyncMock(return_value={})),
+            patch("api.orders._enrich_line_images", new=AsyncMock()),
         ):
             resp = client.post(
                 "/webhooks/shopify/orders",

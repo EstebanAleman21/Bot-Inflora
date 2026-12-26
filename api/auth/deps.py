@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from fastapi import Header, HTTPException
@@ -69,3 +72,36 @@ async def current_user(authorization: str | None = Header(default=None)) -> User
     except supabase.SupabaseError as exc:   # fail closed
         log.error("login check failed: %s", exc)
         raise HTTPException(status_code=503, detail="Login service unavailable") from exc
+
+
+def auth_required() -> bool:
+    """The switch: while off, routes behave as they did before staff login existed."""
+    return os.getenv("AUTH_REQUIRED", "").strip().lower() in ("on", "true", "1", "yes")
+
+
+def guard(*roles: str, api_key: Callable[[], str] = lambda: ""):
+    """Dependency for a protected route. Returns the signed-in User, or None for API-key / open access.
+
+    AUTH_REQUIRED on:  a session with one of `roles`, or the route's API key if one is configured.
+    AUTH_REQUIRED off: the old behaviour (API key checked only if configured); a session, when
+                       sent, is still read so changes can be attributed to a person.
+    """
+    async def dependency(authorization: str | None = Header(default=None),
+                         x_api_key: str | None = Header(default=None)) -> User | None:
+        key = api_key()
+        key_ok = bool(key) and hmac.compare_digest((x_api_key or "").encode(), key.encode())
+        if not auth_required():
+            if key and not key_ok:
+                raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+            try:
+                return await current_user(authorization)
+            except HTTPException:
+                return None
+        if key_ok:
+            return None
+        user = await current_user(authorization)
+        if user.role not in roles:
+            raise HTTPException(status_code=403, detail="Your role cannot do this")
+        return user
+
+    return dependency
