@@ -6,6 +6,7 @@ dependencies = [
     "fastapi",
     "httpx",
     "upstash-redis",
+    "tzdata",
     "python-dotenv",
 ]
 
