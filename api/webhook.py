@@ -2481,6 +2481,10 @@ app.add_middleware(
 
 app.include_router(_orders_router)
 
+from .auth.router import router as _auth_router  # noqa: E402
+
+app.include_router(_auth_router)
+
 from .promo.router import public_router as _promo_public_router  # noqa: E402
 from .promo.router import router as _promo_router  # noqa: E402
 
