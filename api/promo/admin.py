@@ -30,7 +30,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..auth.deps import auth_required, guard
+from ..common import supabase
 from ..common.redis_client import get_redis
+from ..dashboard import sync as dashboard_sync
 from datetime import date
 
 from . import consent, delivery, optin, order_lookup, schedule, sender, shopify_sync, writeback
@@ -186,6 +188,8 @@ async def cron_pull(authorization: str | None = Header(default=None)) -> dict:
         result = await schedule.pull()
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
+    if supabase.configured():   # save history before the Redis logs expire, even if nobody opens the dashboard
+        await dashboard_sync.run()
     return {"counts": result["counts"], "stored": result["stored"], "truncated": result["truncated"]}
 
 

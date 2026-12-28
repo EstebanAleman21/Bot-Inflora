@@ -65,3 +65,14 @@ Overtime = hours over 48 in a week (Monday to Sunday). Breaks are not tracked. I
 payroll calculation. (`profiles.daily_hours`, `employer.breaks_count_as_work` and `attendance_breaks` are unused.)
 
 Records must be kept for the employment relationship plus one year: never delete them, and take backups.
+
+## Admin dashboard
+
+`/dashboard` (admins only) reads copies kept in Supabase (`order_facts`, `promo_messages`, `promo_statuses`).
+
+- Orders come from Shopify. Without the `read_all_orders` scope the first copy reaches back 60 days; history
+  grows from then on.
+- The copy runs when the dashboard is opened and with the daily `/api/promo/cron/pull` (needs `CRON_SECRET`).
+- Only live promo sends are counted. A purchase is attributed when the same customer or phone paid an order
+  within 7 days of the message, so it includes people who would have bought anyway.
+- On-time and stage times come from the board's status changes, so they are only as good as the tapping.
