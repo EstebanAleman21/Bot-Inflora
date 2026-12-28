@@ -50,3 +50,19 @@ insert into stores (name, lat, lng, radius_m) values ('Sucursal Centro', 25.6866
 Check-ins are never refused. They are flagged `outside_store`, `no_location` (denied or unavailable)
 or `low_accuracy`. Without stores, positions are saved with no distance. Phone location can be faked:
 treat it as evidence, not proof. The attendance API always requires a login.
+
+## Working-time record (LFT art. 132 XXXIV)
+
+Set the employer once (SQL editor):
+
+```sql
+insert into employer (legal_name, rfc, registro_patronal) values ('...', '...', '...');
+```
+
+Worker data (employee number, NSS, RFC, CURP, puesto) lives in `profiles`. Never commit it to the repo.
+
+Overtime = time over the person's `daily_hours` (default 8) plus ordinary time over the weekly maximum
+(48 h in 2026, 46 h 2027 ... 40 h from 2030). Breaks are subtracted unless `employer.breaks_count_as_work`.
+Confirm this rule against each person's contract; it is a record, not a payroll calculation.
+
+Records must be kept for the employment relationship plus one year: never delete them, and take backups.
