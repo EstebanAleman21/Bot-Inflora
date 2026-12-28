@@ -1,9 +1,11 @@
 """
 Attendance API. Always needs a login (it is new, so AUTH_REQUIRED does not apply).
 
+  florista, conductor, admin
+    GET   /attendance/stores       Locations for the dropdown
   florista, conductor
     GET   /attendance/me           Open shift (or null) and recent records
-    POST  /attendance/check-in     {lat, lng, accuracy_m}: all may be null (location denied)
+    POST  /attendance/check-in     {lat, lng, accuracy_m, store_id}: all may be null (location denied)
     POST  /attendance/check-out    same body
   admin
     GET   /attendance              ?from=YYYY-MM-DD&to=YYYY-MM-DD&user_id=   (Monterrey dates)
@@ -52,6 +54,7 @@ class Position(BaseModel):
     lat: float | None = Field(default=None, ge=-90, le=90)
     lng: float | None = Field(default=None, ge=-180, le=180)
     accuracy_m: float | None = Field(default=None, ge=0)
+    store_id: int | None = None   # the location the person picked; None = nearest
 
     @model_validator(mode="after")
     def both_or_neither(self):
@@ -96,14 +99,29 @@ def _public(row: dict) -> dict:
             "role": profile.get("role"), "edited": bool(edits)}
 
 
+async def _stores() -> list[dict]:
+    return await _db("GET", "stores", params={"select": "id,name,lat,lng,radius_m", "active": "is.true", "order": "name"})
+
+
 async def _stamp(prefix: str, pos: Position) -> dict:
     """Server time plus the position and what it means, as check_in_* / check_out_* columns."""
-    stores = await _db("GET", "stores", params={"select": "name,lat,lng,radius_m", "active": "is.true"})
+    stores = await _stores()
+    if pos.store_id is not None:   # measure against the picked location only
+        stores = [s for s in stores if s["id"] == pos.store_id]
+        if not stores:
+            raise HTTPException(status_code=422, detail="Unknown location")
     found = locate(pos.lat, pos.lng, pos.accuracy_m, stores)
+    if pos.store_id is not None:
+        found["store"] = stores[0]["name"]   # kept even without a position
     return {f"{prefix}_at": datetime.now(timezone.utc).isoformat(), f"{prefix}_lat": pos.lat,
             f"{prefix}_lng": pos.lng, f"{prefix}_accuracy_m": pos.accuracy_m,
             f"{prefix}_distance_m": found["distance_m"], f"{prefix}_store": found["store"],
             f"{prefix}_flags": found["flags"]}
+
+
+@router.get("/stores")
+async def list_stores(_: User = Depends(_need("florista", "conductor", "admin"))) -> list[dict]:
+    return await _stores()
 
 
 @router.get("/me")
