@@ -1,0 +1,3 @@
+# Read by the Supabase GitHub integration. Migrations in supabase/migrations/ are applied
+# when they reach the production branch configured in the Supabase dashboard.
+project_id = "bot-inflora"
