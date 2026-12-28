@@ -5,8 +5,7 @@ Attendance API. Always needs a login (it is new, so AUTH_REQUIRED does not apply
     GET   /attendance/stores        Locations for the dropdown
     GET   /attendance/me            Open shift, recent records, own details and the employer
     POST  /attendance/check-in      {lat, lng, accuracy_m, store_id}: all may be null
-    POST  /attendance/check-out     same body; also ends an open break
-    POST  /attendance/break/start   and /break/end
+    POST  /attendance/check-out     same body
     POST  /attendance/incidents     {type, note}: for today (an admin may set user_id and day)
   admin
     GET   /attendance               ?from=&to=&user_id=&position=&overtime=&incidents=   (Monterrey dates)
@@ -36,8 +35,8 @@ from .location import locate
 
 log = logging.getLogger(__name__)
 
-_PERSON = "username,full_name,role,position,curp,employee_number,daily_hours"
-_SELECT = f"*,profiles!user_id({_PERSON}),attendance_edits(id),attendance_breaks(start_at,end_at)"
+_PERSON = "username,full_name,role,position,curp,employee_number"
+_SELECT = f"*,profiles!user_id({_PERSON}),attendance_edits(id)"
 IncidentType = Literal["retardo", "falta", "permiso", "incapacidad", "vacaciones", "olvido", "falla_sistema", "otro"]
 _PAGE = 1000           # PostgREST's default row limit
 _MAX_RANGE_DAYS = 366
@@ -101,19 +100,17 @@ def _position(profile: dict) -> str:
 
 
 def _public(row: dict) -> dict:
-    """Flatten the embedded profile, edits and breaks."""
+    """Flatten the embedded profile and edits."""
     profile = row.pop("profiles", None) or {}
     edits = row.pop("attendance_edits", None) or []
-    breaks = sorted(row.pop("attendance_breaks", None) or [], key=lambda b: b["start_at"])
     return {**row, "username": profile.get("username"), "full_name": profile.get("full_name"),
             "role": profile.get("role"), "position": _position(profile), "curp": profile.get("curp"),
-            "employee_number": profile.get("employee_number"), "daily_hours": profile.get("daily_hours") or 8,
-            "edited": bool(edits), "breaks": breaks}
+            "employee_number": profile.get("employee_number"), "edited": bool(edits)}
 
 
 async def _employer() -> dict:
-    rows = await _db("GET", "employer", params={"select": "legal_name,rfc,registro_patronal,breaks_count_as_work"})
-    return rows[0] if rows else {"legal_name": "", "rfc": "", "registro_patronal": "", "breaks_count_as_work": False}
+    rows = await _db("GET", "employer", params={"select": "legal_name,rfc,registro_patronal"})
+    return rows[0] if rows else {"legal_name": "", "rfc": "", "registro_patronal": ""}
 
 
 async def _all(table: str, params: list[tuple[str, Any]]) -> list[dict]:
@@ -125,8 +122,8 @@ async def _all(table: str, params: list[tuple[str, Any]]) -> list[dict]:
             return rows
 
 
-async def _with_hours(rows: list[dict]) -> list[dict]:
-    add_hours(rows, {r["user_id"]: float(r["daily_hours"]) for r in rows}, (await _employer())["breaks_count_as_work"])
+def _with_hours(rows: list[dict]) -> list[dict]:
+    add_hours(rows)
     return rows
 
 
@@ -165,36 +162,11 @@ async def my_attendance(user: User = Depends(staff)) -> dict:
                                                    "order": "check_in_at.desc", "limit": 30})
     profile = await _db("GET", "profiles", params={"select": _PERSON, "id": f"eq.{user.id}"})
     me = profile[0] if profile else {}
-    return {"open": (await _with_hours([_public(opened[0])]))[0] if opened else None,
-            "recent": (await _with_hours([_public(r) for r in recent]))[:10],
+    return {"open": _with_hours([_public(opened[0])])[0] if opened else None,
+            "recent": (_with_hours([_public(r) for r in recent]))[:10],
             "person": {"full_name": user.full_name, "curp": me.get("curp"), "position": _position(me or {"role": user.role}),
                        "employee_number": me.get("employee_number")},
             "employer": await _employer()}
-
-
-async def _open_shift(user_id: str) -> dict:
-    rows = await _db("GET", "attendance", params={"select": _SELECT, "user_id": f"eq.{user_id}", "check_out_at": "is.null"})
-    if not rows:
-        raise HTTPException(status_code=409, detail="There is no open shift")
-    return rows[0]
-
-
-@router.post("/break/start", status_code=201)
-async def start_break(user: User = Depends(staff)) -> dict:
-    shift = await _open_shift(user.id)
-    await _db("POST", "attendance_breaks", json={"attendance_id": shift["id"],
-                                                "start_at": datetime.now(timezone.utc).isoformat()})
-    return _public(await _open_shift(user.id))
-
-
-@router.post("/break/end")
-async def end_break(user: User = Depends(staff)) -> dict:
-    shift = await _open_shift(user.id)
-    ended = await _db("PATCH", "attendance_breaks", params={"attendance_id": f"eq.{shift['id']}", "end_at": "is.null"},
-                      json={"end_at": datetime.now(timezone.utc).isoformat()}, headers={"Prefer": "return=representation"})
-    if not ended:
-        raise HTTPException(status_code=409, detail="There is no open break")
-    return _public(await _open_shift(user.id))
 
 
 class Incident(BaseModel):
@@ -225,10 +197,6 @@ async def check_in(pos: Position, user: User = Depends(staff)) -> dict:
 @router.post("/check-out")
 async def check_out(pos: Position, user: User = Depends(staff)) -> dict:
     stamp = await _stamp("check_out", pos)
-    opened = await _db("GET", "attendance", params={"select": "id", "user_id": f"eq.{user.id}", "check_out_at": "is.null"})
-    if opened:   # leaving during a break ends it at the same moment
-        await _db("PATCH", "attendance_breaks", params={"attendance_id": f"eq.{opened[0]['id']}", "end_at": "is.null"},
-                  json={"end_at": stamp["check_out_at"]})
     saved = await _db("PATCH", "attendance",
                       params={"select": _SELECT, "user_id": f"eq.{user.id}", "check_out_at": "is.null"},
                       json=stamp, headers={"Prefer": "return=representation"})
@@ -276,7 +244,7 @@ async def _search(f: Filters) -> list[dict]:
                                      ("check_in_at", f"lt.{until}"), ("order", "check_in_at.desc,id")]
     if f.user_id:
         params.append(("user_id", f"eq.{f.user_id}"))
-    rows = await _with_hours([_public(r) for r in await _all("attendance", params)])
+    rows = _with_hours([_public(r) for r in await _all("attendance", params)])
     reported: dict[tuple[str, str], list[dict]] = {}
     for i in await _incidents(f):
         reported.setdefault((i["user_id"], i["day"]), []).append({"type": i["type"], "note": i["note"]})
@@ -345,8 +313,8 @@ async def export_csv(f: Filters = Depends(), _: User = Depends(admin)) -> Respon
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["Patrón", "RFC patrón", "Registro patronal", "Núm. empleado", "Nombre", "CURP", "Puesto",
-                     "Fecha", "Inicio de jornada", "Fecha de conclusión", "Conclusión de jornada", "Periodos de descanso",
-                     "Descanso (h:mm)", "Horas trabajadas", "Horas ordinarias", "Horas extraordinarias", "Incidencias",
+                     "Fecha", "Inicio de jornada", "Fecha de conclusión", "Conclusión de jornada", "Horas trabajadas",
+                     "Acumulado semana", "Horas ordinarias", "Horas extraordinarias (+48 h semana)", "Incidencias",
                      "Lugar entrada", "Distancia entrada (m)", "Avisos entrada",
                      "Lugar salida", "Distancia salida (m)", "Avisos salida", "Corregido"])
 
@@ -359,8 +327,7 @@ async def export_csv(f: Filters = Depends(), _: User = Depends(admin)) -> Respon
             r["employee_number"], r["full_name"] or r["username"], r["curp"], r["position"],
             local_day(r["check_in_at"]).isoformat(), _clock(r["check_in_at"]),
             local_day(r["check_out_at"]).isoformat() if r["check_out_at"] else "", _clock(r["check_out_at"]),
-            " | ".join(f"{_clock(b['start_at'])}-{_clock(b['end_at'])}" for b in r["breaks"]),
-            _hhmm(r["break_minutes"]), _hhmm(r["worked_minutes"]), _hhmm(r["ordinary_minutes"]),
+            _hhmm(r["worked_minutes"]), _hhmm(r["week_minutes"]), _hhmm(r["ordinary_minutes"]),
             _hhmm(r["extra_minutes"]), _incident_text(r["incidents"]),
             r["check_in_store"], r["check_in_distance_m"], " ".join(r["check_in_flags"]),
             r["check_out_store"], r["check_out_distance_m"], " ".join(r["check_out_flags"]),
@@ -371,7 +338,7 @@ async def export_csv(f: Filters = Depends(), _: User = Depends(admin)) -> Respon
         for i in await _incidents(f):
             if (i["user_id"], i["day"]) not in worked:
                 write(head + [i["employee_number"], i["full_name"] or i["username"], i["curp"], i["position"], i["day"],
-                              "", "", "", "", "", "", "", "", _incident_text([i])] + [""] * 7)
+                              "", "", "", "", "", "", "", _incident_text([i])] + [""] * 7)
     return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",   # BOM: Excel reads accents
                     headers={"Content-Disposition": 'attachment; filename="asistencia.csv"'})
 
