@@ -1,4 +1,6 @@
 """Attendance API against a small in-memory stand-in for the attendance tables."""
+import csv
+import io
 import json
 import uuid
 
@@ -7,7 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.attendance.hours import add_hours, weekly_limit_hours
+from api.attendance.hours import add_hours
 from api.attendance.location import distance_m, locate
 from api.attendance.router import router
 
@@ -15,7 +17,7 @@ app = FastAPI()
 app.include_router(router)
 client = TestClient(app)
 
-EMPLOYER = {"legal_name": "Flores SA", "rfc": "FSA000101AA1", "registro_patronal": "Y00", "breaks_count_as_work": False}
+EMPLOYER = {"legal_name": "Flores SA", "rfc": "FSA000101AA1", "registro_patronal": "Y00"}
 STORE = {"id": 1, "name": "Centro", "lat": 25.6866, "lng": -100.3161, "radius_m": 150}
 HERE = {"lat": 25.6867, "lng": -100.3161, "accuracy_m": 10}
 OTHER = {"id": 2, "name": "Norte", "lat": 25.75, "lng": -100.3161, "radius_m": 150}
@@ -41,19 +43,6 @@ def db(fake_supabase, monkeypatch):
                 return httpx.Response(201, json=incidents[-1:])
             found = [i for i in incidents if "user_id" not in q or i["user_id"] == q["user_id"].removeprefix("eq.")]
             return httpx.Response(200, json=[{**i, "profiles": fake_supabase.profiles[i["user_id"]]} for i in found])
-        if path == "/rest/v1/attendance_breaks":
-            body = json.loads(request.content)
-            if request.method == "POST":
-                row = next(r for r in records if r["id"] == body["attendance_id"])
-                if any(not b["end_at"] for b in row["attendance_breaks"]):
-                    return httpx.Response(409, json={"code": "23505"})
-                row["attendance_breaks"].append({"start_at": body["start_at"], "end_at": None})
-                return httpx.Response(201)
-            row = next(r for r in records if r["id"] == q["attendance_id"].removeprefix("eq."))
-            ended = [b for b in row["attendance_breaks"] if not b["end_at"]]
-            for b in ended:
-                b.update(body)
-            return httpx.Response(200, json=ended)
         if path == "/rest/v1/rpc/manual_attendance":
             calls.append(request)
             return httpx.Response(200, json=str(uuid.uuid4()))
@@ -86,7 +75,7 @@ def db(fake_supabase, monkeypatch):
             if any(r["user_id"] == row["user_id"] and not r["check_out_at"] for r in records):
                 return httpx.Response(409, json={"code": "23505", "message": "duplicate"})
             row = {"id": str(uuid.uuid4()), "check_out_at": None, "check_out_flags": [], "check_out_store": None,
-                   "check_out_distance_m": None, "attendance_edits": [], "attendance_breaks": [], **row}
+                   "check_out_distance_m": None, "attendance_edits": [], **row}
             records.append(row)
             return httpx.Response(201, json=out([row]))
         found = [r for r in records if matches(r)]
@@ -209,44 +198,27 @@ def test_stores_for_everyone_signed_in(db):
     assert client.get("/attendance/stores", headers=db.add_user("admin")).status_code == 200
 
 
-def _shift(uid, day, start, end, breaks=()):
+def _shift(uid, day, start, end):
     at = lambda t: f"{day}T{t}:00-06:00"
-    return {"user_id": uid, "check_in_at": at(start), "check_out_at": at(end) if end else None,
-            "breaks": [{"start_at": at(a), "end_at": at(b)} for a, b in breaks]}
+    return {"user_id": uid, "check_in_at": at(start), "check_out_at": at(end) if end else None}
 
 
-def test_daily_overtime_and_breaks():
-    r = _shift("a", "2026-12-07", "08:00", "19:00", [("13:00", "14:00")])
-    add_hours([r], {"a": 8}, False)
-    assert (r["worked_minutes"], r["ordinary_minutes"], r["extra_minutes"], r["break_minutes"]) == (600, 480, 120, 60)
-    add_hours([r], {"a": 8}, True)   # breaks that count as work
-    assert (r["worked_minutes"], r["extra_minutes"]) == (660, 180)
+def test_overtime_is_what_goes_past_48_hours_in_a_week():
+    # Mon-Fri 10 h = 50 h: the last 2 h of Friday are overtime, and all of Saturday
+    week = [_shift("a", f"2027-01-{d:02d}", "08:00", "18:00") for d in range(4, 9)]
+    week.append(_shift("a", "2027-01-09", "09:00", "13:00"))
+    add_hours(week)
+    assert [r["extra_minutes"] for r in week] == [0, 0, 0, 0, 120, 240]
+    assert [r["ordinary_minutes"] for r in week][-2:] == [480, 0]
+    assert week[-1]["week_minutes"] == 54 * 60
 
 
-def test_weekly_limit_follows_the_reform():
-    assert [weekly_limit_hours(y) for y in (2026, 2027, 2028, 2029, 2030, 2035)] == [48, 46, 44, 42, 40, 40]
-    # Six 8 h days in 2027 = 48 h: the last 2 h are over the 46 h week
-    week = [_shift("a", f"2027-01-{d:02d}", "09:00", "17:00") for d in range(4, 10)]
-    add_hours(week, {"a": 8}, False)
-    assert sum(r["ordinary_minutes"] for r in week) == 46 * 60 and week[-1]["extra_minutes"] == 120
-
-
-def test_two_shifts_one_day_share_the_daily_hours():
-    day = [_shift("a", "2026-12-07", "07:00", "12:00"), _shift("a", "2026-12-07", "13:00", "18:00"),
-           _shift("a", "2026-12-08", "09:00", None)]
-    add_hours(day, {"a": 8}, False)
-    assert [r["extra_minutes"] for r in day] == [0, 120, None]
-
-
-def test_breaks(db):
-    me = db.add_user("manager")
-    assert client.post("/attendance/break/start", headers=me).status_code == 409   # not checked in
-    client.post("/attendance/check-in", json=HERE, headers=me)
-    assert client.post("/attendance/break/end", headers=me).status_code == 409
-    assert client.post("/attendance/break/start", headers=me).json()["breaks"][0]["end_at"] is None
-    assert client.post("/attendance/break/start", headers=me).status_code == 409
-    left = client.post("/attendance/check-out", json=HERE, headers=me).json()
-    assert left["breaks"][0]["end_at"] == left["check_out_at"]
+def test_weeks_and_people_are_counted_apart_and_long_days_are_not_overtime():
+    rows = [_shift("a", "2026-12-06", "06:00", "23:00"), _shift("a", "2026-12-07", "06:00", "23:00"),
+            _shift("b", "2026-12-07", "09:00", None)]
+    add_hours(rows)
+    assert [r["extra_minutes"] for r in rows] == [0, 0, None]
+    assert rows[1]["week_minutes"] == 17 * 60
 
 
 def test_incidents(db):
@@ -276,3 +248,17 @@ def test_admin_filters_and_manual_entry(db):
             "check_out_at": "2026-01-05T17:00:00-06:00", "reason": "sin internet"}
     assert client.post("/attendance/manual", json=body, headers=boss).status_code == 201
     assert client.post("/attendance/manual", json=body, headers=me).status_code == 403
+
+
+def test_csv_columns_line_up(db):
+    me, boss = db.add_user("florista"), db.add_user("admin")
+    client.post("/attendance/check-in", json=HERE, headers=me)
+    client.post("/attendance/check-out", json=HERE, headers=me)
+    uid = "00000000-0000-0000-0000-000000000000"
+    db.profiles[uid] = {"id": uid, "username": "leo", "full_name": "Leo", "role": "conductor"}
+    absent = {"type": "falta", "user_id": uid, "day": "2026-01-02"}
+    assert client.post("/attendance/incidents", json=absent, headers=boss).status_code == 201
+    rows = list(csv.reader(io.StringIO(client.get("/attendance/export.csv?from=2026-01-01&to=2026-12-31", headers=boss).text.lstrip("\ufeff"))))
+    assert len(rows) == 3 and len({len(r) for r in rows}) == 1
+    absence = dict(zip(rows[0], rows[-1]))
+    assert absence["Incidencias"] == "falta" and absence["Horas trabajadas"] == ""

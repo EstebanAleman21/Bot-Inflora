@@ -61,8 +61,7 @@ insert into employer (legal_name, rfc, registro_patronal) values ('...', '...', 
 
 Worker data (employee number, NSS, RFC, CURP, puesto) lives in `profiles`. Never commit it to the repo.
 
-Overtime = time over the person's `daily_hours` (default 8) plus ordinary time over the weekly maximum
-(48 h in 2026, 46 h 2027 ... 40 h from 2030). Breaks are subtracted unless `employer.breaks_count_as_work`.
-Confirm this rule against each person's contract; it is a record, not a payroll calculation.
+Overtime = hours over 48 in a week (Monday to Sunday). Breaks are not tracked. It is a record, not a
+payroll calculation. (`profiles.daily_hours`, `employer.breaks_count_as_work` and `attendance_breaks` are unused.)
 
 Records must be kept for the employment relationship plus one year: never delete them, and take backups.
