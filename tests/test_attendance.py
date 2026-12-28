@@ -14,9 +14,10 @@ app = FastAPI()
 app.include_router(router)
 client = TestClient(app)
 
-STORE = {"name": "Centro", "lat": 25.6866, "lng": -100.3161, "radius_m": 150}
+STORE = {"id": 1, "name": "Centro", "lat": 25.6866, "lng": -100.3161, "radius_m": 150}
 HERE = {"lat": 25.6867, "lng": -100.3161, "accuracy_m": 10}
-FAR = {"lat": 25.75, "lng": -100.3161, "accuracy_m": 10}
+OTHER = {"id": 2, "name": "Norte", "lat": 25.75, "lng": -100.3161, "radius_m": 150}
+FAR = {"lat": 25.80, "lng": -100.3161, "accuracy_m": 10}
 NOWHERE = {"lat": None, "lng": None, "accuracy_m": None}
 
 
@@ -30,7 +31,7 @@ def db(fake_supabase, monkeypatch):
     def handle(request: httpx.Request) -> httpx.Response:
         path, q = request.url.path, request.url.params
         if path == "/rest/v1/stores":
-            return httpx.Response(200, json=[STORE])
+            return httpx.Response(200, json=[STORE, OTHER])
         if path == "/rest/v1/rpc/correct_attendance":
             body = json.loads(request.content)
             calls.append(request)
@@ -159,3 +160,23 @@ def test_location_rules():
     # a huge error margin cannot excuse a position kilometres away
     assert "outside_store" in locate(25.75, -100.3161, 9000, [STORE])["flags"]
     assert locate(25.0, -100.0, 5, []) == {"distance_m": None, "store": None, "flags": []}
+
+
+def test_the_picked_location_is_what_gets_checked(db):
+    me = db.add_user("florista")
+    assert [s["name"] for s in client.get("/attendance/stores", headers=me).json()] == ["Centro", "Norte"]
+    # standing at Centro but picking Norte: recorded as Norte and flagged
+    came = client.post("/attendance/check-in", json={**HERE, "store_id": 2}, headers=me).json()
+    assert came["check_in_store"] == "Norte" and came["check_in_flags"] == ["outside_store"]
+    left = client.post("/attendance/check-out", json={**NOWHERE, "store_id": 1}, headers=me).json()
+    assert left["check_out_store"] == "Centro" and left["check_out_flags"] == ["no_location"]
+
+
+def test_unknown_location_is_rejected(db):
+    resp = client.post("/attendance/check-in", json={**HERE, "store_id": 99}, headers=db.add_user("florista"))
+    assert resp.status_code == 422 and not db.records
+
+
+def test_stores_are_not_for_managers(db):
+    assert client.get("/attendance/stores", headers=db.add_user("manager")).status_code == 403
+    assert client.get("/attendance/stores", headers=db.add_user("admin")).status_code == 200
