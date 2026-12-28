@@ -1,6 +1,6 @@
 """
 Promo admin API (curl-friendly). Auth: X-API-Key must equal PROMO_API_KEY, falling back to
-ORDERS_API_KEY; if neither is set auth is disabled (same behaviour as the orders board).
+ORDERS_API_KEY, or an admin login. With AUTH_REQUIRED off and neither key set, it is open.
 
   GET  /api/promo/optins                 Counts, plus the most recently changed records
   POST /api/promo/optins                 Record consent for phones you already have consent for
@@ -26,9 +26,10 @@ from __future__ import annotations
 import os
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from ..auth.deps import auth_required, guard
 from ..common.redis_client import get_redis
 from datetime import date
 
@@ -37,10 +38,12 @@ from . import consent, delivery, optin, order_lookup, schedule, sender, shopify_
 router = APIRouter(prefix="/api/promo", tags=["promo-admin"])
 
 
-def _require_key(x_api_key: str | None) -> None:
-    key = os.getenv("PROMO_API_KEY") or os.getenv("ORDERS_API_KEY", "")
-    if key and x_api_key != key:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+def _api_key() -> str:
+    return os.getenv("PROMO_API_KEY") or os.getenv("ORDERS_API_KEY", "")
+
+
+# An admin login or the API key (see api/auth/deps.py). The cron routes use CRON_SECRET instead.
+ACCESS = [Depends(guard("admin", api_key=_api_key))]
 
 
 class ConsentBatch(BaseModel):
@@ -49,10 +52,8 @@ class ConsentBatch(BaseModel):
     source: str = Field(min_length=1, max_length=64, description='e.g. "in_store", "import"')
 
 
-@router.get("/optins")
-async def list_optins(limit: int = Query(20, ge=1, le=200),
-                      x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.get("/optins", dependencies=ACCESS)
+async def list_optins(limit: int = Query(20, ge=1, le=200)) -> dict:
     redis = get_redis()
     recent = await redis.zrange(optin.OPTIN_INDEX, 0, -1)
     recent = list(recent)
@@ -69,10 +70,9 @@ async def list_optins(limit: int = Query(20, ge=1, le=200),
     return {"total": len(recent), **counts, "latest": latest}
 
 
-@router.post("/optins")
-async def set_optins(body: ConsentBatch, x_api_key: str | None = Header(default=None)) -> dict:
+@router.post("/optins", dependencies=ACCESS)
+async def set_optins(body: ConsentBatch) -> dict:
     """Only use opted_in for people who actually agreed to WhatsApp promotions."""
-    _require_key(x_api_key)
     done, invalid = 0, []
     for raw in body.phones:
         if len(optin.normalize_phone(raw)) < 11:
@@ -86,21 +86,17 @@ async def set_optins(body: ConsentBatch, x_api_key: str | None = Header(default=
     return {"recorded": done, "invalid": invalid}
 
 
-@router.post("/optins/sync-shopify")
-async def sync_shopify(dry_run: bool = True, max_pages: int = Query(20, ge=1, le=100),
-                       x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.post("/optins/sync-shopify", dependencies=ACCESS)
+async def sync_shopify(dry_run: bool = True, max_pages: int = Query(20, ge=1, le=100)) -> dict:
     try:
         return await shopify_sync.sync_consent(max_pages=max_pages, dry_run=dry_run)
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
 
-@router.get("/consent")
+@router.get("/consent", dependencies=ACCESS)
 async def check_consent(order: str | None = None, customer_id: str | None = None,
-                        phone: str | None = None,
-                        x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                        phone: str | None = None) -> dict:
     if not (order or customer_id or phone):
         raise HTTPException(status_code=422, detail="Pass order, customer_id or phone")
     try:
@@ -109,21 +105,18 @@ async def check_consent(order: str | None = None, customer_id: str | None = None
         raise HTTPException(status_code=502, detail=str(e))
 
 
-@router.post("/optins/retry-writeback")
-async def retry_writeback(x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.post("/optins/retry-writeback", dependencies=ACCESS)
+async def retry_writeback() -> dict:
     return await writeback.retry_pending()
 
 
-@router.get("/customers")
+@router.get("/customers", dependencies=ACCESS)
 async def list_customers(limit: int = Query(50, ge=1, le=100),
-                         sort: Literal["recent", "top"] = "recent",
-                         x_api_key: str | None = Header(default=None)) -> dict:
+                         sort: Literal["recent", "top"] = "recent") -> dict:
     """Returns customer names and phones, so unlike the other endpoints it refuses to run
-    unless an API key is configured (PROMO_API_KEY or ORDERS_API_KEY)."""
-    if not (os.getenv("PROMO_API_KEY") or os.getenv("ORDERS_API_KEY")):
+    unless access is restricted (AUTH_REQUIRED, PROMO_API_KEY or ORDERS_API_KEY)."""
+    if not (auth_required() or _api_key()):
         raise HTTPException(status_code=503, detail="Set PROMO_API_KEY before listing customers")
-    _require_key(x_api_key)
     try:
         customers = await consent.list_customers(limit=limit, sort=sort)
     except RuntimeError as e:
@@ -131,10 +124,9 @@ async def list_customers(limit: int = Query(50, ge=1, le=100),
     return {"count": len(customers), "sort": sort, "customers": customers}
 
 
-@router.get("/order")
-async def get_order(order: str, x_api_key: str | None = Header(default=None)) -> dict:
+@router.get("/order", dependencies=ACCESS)
+async def get_order(order: str) -> dict:
     """Read-only. Shows only the customer's first name and the last 4 digits of their phone."""
-    _require_key(x_api_key)
     try:
         found = await order_lookup.lookup(order)
     except RuntimeError as e:
@@ -144,11 +136,9 @@ async def get_order(order: str, x_api_key: str | None = Header(default=None)) ->
     return found
 
 
-@router.get("/schedule/preview")
+@router.get("/schedule/preview", dependencies=ACCESS)
 async def schedule_preview(days: int = Query(35, ge=1, le=120), scan: bool = False,
-                           max_pages: int = Query(10, ge=1, le=50),
-                           x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                           max_pages: int = Query(10, ge=1, le=50)) -> dict:
     try:
         result = await schedule.build(days=days, scan=scan, max_pages=max_pages)
     except RuntimeError as e:
@@ -157,29 +147,24 @@ async def schedule_preview(days: int = Query(35, ge=1, le=120), scan: bool = Fal
     return result
 
 
-@router.post("/schedule/pull")
+@router.post("/schedule/pull", dependencies=ACCESS)
 async def schedule_pull(days: int = Query(35, ge=1, le=120), scan: bool = False,
-                        max_pages: int = Query(10, ge=1, le=50),
-                        x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                        max_pages: int = Query(10, ge=1, le=50)) -> dict:
     try:
         return await schedule.pull(days=days, scan=scan, max_pages=max_pages)
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
 
-@router.get("/schedule")
+@router.get("/schedule", dependencies=ACCESS)
 async def schedule_list(status: Literal["scheduled", "sent", "cancelled", "missed", "failed", "skipped_optout"] | None = None,
-                        limit: int = Query(100, ge=1, le=500),
-                        x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                        limit: int = Query(100, ge=1, le=500)) -> dict:
     entries = await schedule.list_stored(status=status, limit=limit)
     return {"count": len(entries), "entries": entries}
 
 
-@router.post("/schedule/cancel")
-async def schedule_cancel(order: str, x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.post("/schedule/cancel", dependencies=ACCESS)
+async def schedule_cancel(order: str) -> dict:
     if not await schedule.cancel(order):
         raise HTTPException(status_code=404, detail="No scheduled reminder for that order")
     return {"cancelled": order}
@@ -210,25 +195,20 @@ async def cron_send(authorization: str | None = Header(default=None)) -> dict:
     return await sender.run()
 
 
-@router.get("/send/status")
-async def send_status(x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.get("/send/status", dependencies=ACCESS)
+async def send_status() -> dict:
     return await sender.status()
 
 
-@router.post("/send/run")
+@router.post("/send/run", dependencies=ACCESS)
 async def send_run(dry_run: bool = False, include_upcoming: bool | None = None,
-                   limit: int | None = Query(None, ge=0, le=500), repeat_test: bool = False,
-                   x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                   limit: int | None = Query(None, ge=0, le=500), repeat_test: bool = False) -> dict:
     return await sender.run(dry_run=dry_run, include_upcoming=include_upcoming, limit=limit,
                             repeat_test=repeat_test)
 
 
-@router.get("/send/statuses")
-async def send_statuses(day: date | None = None, only_failed: bool = False,
-                        x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.get("/send/statuses", dependencies=ACCESS)
+async def send_statuses(day: date | None = None, only_failed: bool = False) -> dict:
     rows = await delivery.read(day, only_failed=only_failed)
     counts: dict[str, int] = {}
     for r in rows:
@@ -236,20 +216,17 @@ async def send_statuses(day: date | None = None, only_failed: bool = False,
     return {"counts": counts, "rows": rows}
 
 
-@router.get("/send/log")
-async def send_log(day: date | None = None, x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+@router.get("/send/log", dependencies=ACCESS)
+async def send_log(day: date | None = None) -> dict:
     rows = await sender.read_log(day)
     return {"count": len(rows), "rows": rows}
 
 
-@router.get("/schedule/phone-audit")
+@router.get("/schedule/phone-audit", dependencies=ACCESS)
 async def schedule_phone_audit(days: int = Query(35, ge=1, le=120),
                                month: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
                                max_pages: int = Query(10, ge=1, le=50),
-                               limit: int = Query(30, ge=1, le=100),
-                               x_api_key: str | None = Header(default=None)) -> dict:
-    _require_key(x_api_key)
+                               limit: int = Query(30, ge=1, le=100)) -> dict:
     try:
         return await schedule.phone_audit(days=days, max_pages=max_pages, limit=limit, month=month)
     except RuntimeError as e:

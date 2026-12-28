@@ -24,3 +24,17 @@ select set_staff_profile('maria', 'florista', 'María López');
 Roles: `admin`, `manager`, `florista`, `conductor`. The person signs in with `maria` and the password.
 
 To remove access: `update profiles set active = false where username = 'maria';`
+
+## Requiring login (`AUTH_REQUIRED`)
+
+`AUTH_REQUIRED=on` in Vercel (then redeploy) protects these routes. Turn it on only after the web app
+with the login screen is live, and after an admin and a manager account work. To undo, set it to `off`.
+
+| Routes | Who |
+|---|---|
+| `/orders`, `/orders/backfill` | admin, manager, or `X-API-Key: ORDERS_API_KEY` |
+| `/api/promo/*` admin | admin, or `X-API-Key: PROMO_API_KEY` / `ORDERS_API_KEY` |
+| `/api/debug/*` | admin |
+| Shopify and WhatsApp webhooks, cron | unchanged (their own signatures and `CRON_SECRET`) |
+
+With it on, changes made on the board record the username (`board.updated_by`, `board.history[].by`).
