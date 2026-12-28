@@ -1,3 +1,4 @@
 # Read by the Supabase GitHub integration. Migrations in supabase/migrations/ are applied
 # when they reach the production branch configured in the Supabase dashboard.
+# "Deploy to production" must be on there, with working directory "." (the repository root).
 project_id = "bot-inflora"
