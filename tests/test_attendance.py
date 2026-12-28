@@ -1,0 +1,161 @@
+"""Attendance API against a small in-memory stand-in for the attendance tables."""
+import json
+import uuid
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api.attendance.location import distance_m, locate
+from api.attendance.router import router
+
+app = FastAPI()
+app.include_router(router)
+client = TestClient(app)
+
+STORE = {"name": "Centro", "lat": 25.6866, "lng": -100.3161, "radius_m": 150}
+HERE = {"lat": 25.6867, "lng": -100.3161, "accuracy_m": 10}
+FAR = {"lat": 25.75, "lng": -100.3161, "accuracy_m": 10}
+NOWHERE = {"lat": None, "lng": None, "accuracy_m": None}
+
+
+@pytest.fixture
+def db(fake_supabase, monkeypatch):
+    """Extends the fake with /rest/v1/{stores,attendance,rpc/...}."""
+    records: list[dict] = []
+    calls: list[httpx.Request] = []
+    base = fake_supabase.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path, q = request.url.path, request.url.params
+        if path == "/rest/v1/stores":
+            return httpx.Response(200, json=[STORE])
+        if path == "/rest/v1/rpc/correct_attendance":
+            body = json.loads(request.content)
+            calls.append(request)
+            row = next((r for r in records if r["id"] == body["p_id"]), None)
+            if row:
+                row.update(check_in_at=body["p_check_in"], check_out_at=body["p_check_out"])
+                row["attendance_edits"] = [{"id": 1}]
+            return httpx.Response(200, json=bool(row))
+        if path != "/rest/v1/attendance":
+            return base(request)
+        calls.append(request)
+
+        def matches(r):
+            if "user_id" in q and r["user_id"] != q["user_id"].removeprefix("eq."):
+                return False
+            if "id" in q and r["id"] != q["id"].removeprefix("eq."):
+                return False
+            return not (q.get("check_out_at") == "is.null" and r["check_out_at"])
+
+        def out(rows):
+            return [{**r, "profiles": {k: fake_supabase.profiles[r["user_id"]][k] for k in ("username", "full_name", "role")}} for r in rows]
+
+        if request.method == "POST":
+            row = json.loads(request.content)
+            if any(r["user_id"] == row["user_id"] and not r["check_out_at"] for r in records):
+                return httpx.Response(409, json={"code": "23505", "message": "duplicate"})
+            row = {"id": str(uuid.uuid4()), "check_out_at": None, "check_out_flags": [], "check_out_store": None,
+                   "check_out_distance_m": None, "attendance_edits": [], **row}
+            records.append(row)
+            return httpx.Response(201, json=out([row]))
+        found = [r for r in records if matches(r)]
+        if request.method == "PATCH":
+            for r in found:
+                r.update(json.loads(request.content))
+        return httpx.Response(200, json=out(found))
+
+    fake_supabase.handle = handle
+    from api.common import supabase
+    monkeypatch.setattr(supabase, "_transport", httpx.MockTransport(handle))
+    fake_supabase.records, fake_supabase.calls = records, calls
+    return fake_supabase
+
+
+def test_check_in_then_out(db):
+    me = db.add_user("florista", username="maria")
+    came = client.post("/attendance/check-in", json=HERE, headers=me)
+    assert came.status_code == 201
+    assert came.json()["username"] == "maria"
+    assert came.json()["check_in_flags"] == [] and came.json()["check_in_distance_m"] == 11
+    assert client.get("/attendance/me", headers=me).json()["open"]["id"] == came.json()["id"]
+    assert client.post("/attendance/check-in", json=HERE, headers=me).status_code == 409
+    left = client.post("/attendance/check-out", json=FAR, headers=me).json()
+    assert left["check_out_at"] >= left["check_in_at"]
+    assert left["check_out_flags"] == ["outside_store"]
+    assert client.get("/attendance/me", headers=me).json()["open"] is None
+    assert client.post("/attendance/check-out", json=HERE, headers=me).status_code == 409
+
+
+def test_denied_location_is_accepted_and_flagged(db):
+    resp = client.post("/attendance/check-in", json=NOWHERE, headers=db.add_user("conductor"))
+    assert resp.status_code == 201 and resp.json()["check_in_flags"] == ["no_location"]
+
+
+def test_the_client_cannot_choose_the_time(db):
+    resp = client.post("/attendance/check-in", json={**HERE, "check_in_at": "2001-01-01T00:00:00Z"},
+                       headers=db.add_user("florista"))
+    assert not resp.json()["check_in_at"].startswith("2001")
+
+
+@pytest.mark.parametrize("bad", [{"lat": 25.6}, {"lat": 95, "lng": 0}, {"lat": 0, "lng": 0, "accuracy_m": -1}])
+def test_bad_positions_are_rejected(db, bad):
+    assert client.post("/attendance/check-in", json=bad, headers=db.add_user("florista")).status_code == 422
+
+
+@pytest.mark.parametrize("role,staff_status,admin_status", [("florista", 200, 403), ("conductor", 200, 403),
+                                                            ("manager", 403, 403), ("admin", 403, 200)])
+def test_roles(db, role, staff_status, admin_status):
+    headers = db.add_user(role)
+    assert client.get("/attendance/me", headers=headers).status_code == staff_status
+    assert client.get("/attendance", headers=headers).status_code == admin_status
+    assert client.get("/attendance/export.csv", headers=headers).status_code == admin_status
+
+
+def test_login_needed_even_with_the_switch_off(db, monkeypatch):
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    for method, path in [("GET", "/attendance"), ("GET", "/attendance/me"), ("POST", "/attendance/check-in")]:
+        assert client.request(method, path, json=NOWHERE).status_code == 401
+
+
+def test_date_range_uses_monterrey_days(db):
+    admin = db.add_user("admin")
+    client.get("/attendance?from=2026-12-01&to=2026-12-02", headers=admin)
+    assert db.calls[-1].url.params.get_list("check_in_at") == [
+        "gte.2026-12-01T00:00:00-06:00", "lt.2026-12-03T00:00:00-06:00"]
+    assert client.get("/attendance?from=2026-12-02&to=2026-12-01", headers=admin).status_code == 422
+
+
+def test_correction(db):
+    client.post("/attendance/check-in", json=HERE, headers=db.add_user("florista"))
+    admin, rid = db.add_user("admin"), db.records[0]["id"]
+    body = {"check_in_at": "2026-01-05T09:00:00-06:00", "check_out_at": "2026-01-05T17:00:00-06:00", "reason": "olvido"}
+    resp = client.patch(f"/attendance/{rid}", json=body, headers=admin)
+    assert resp.status_code == 200 and resp.json()["edited"] is True
+    assert client.patch(f"/attendance/{uuid.uuid4()}", json=body, headers=admin).status_code == 404
+    for bad in ({**body, "check_out_at": "2026-01-05T08:00:00-06:00"}, {**body, "reason": "  "},
+                {**body, "check_in_at": "2026-01-05T09:00:00"}, {**body, "check_out_at": "2999-01-01T00:00:00Z"},
+                {k: v for k, v in body.items() if k != "check_out_at"}):
+        assert client.patch(f"/attendance/{rid}", json=bad, headers=admin).status_code == 422
+
+
+def test_csv_neutralises_formulas(db):
+    me = db.add_user("florista", username="eva")
+    db.profiles["uid-eva"]["full_name"] = "=HYPERLINK(1)"
+    client.post("/attendance/check-in", json=HERE, headers=me)
+    resp = client.get("/attendance/export.csv", headers=db.add_user("admin"))
+    assert resp.headers["content-type"].startswith("text/csv")
+    assert "'=HYPERLINK(1)" in resp.text and "eva" in resp.text
+
+
+def test_location_rules():
+    assert 110 < distance_m(25.0, -100.0, 25.001, -100.0) < 112
+    assert locate(25.6866, -100.3161, 500, [STORE])["flags"] == ["low_accuracy"]
+    # ~200 m away with 60 m of uncertainty still counts; with 10 m it does not
+    assert locate(25.6884, -100.3161, 60, [STORE])["flags"] == []
+    assert locate(25.6884, -100.3161, 10, [STORE])["flags"] == ["outside_store"]
+    # a huge error margin cannot excuse a position kilometres away
+    assert "outside_store" in locate(25.75, -100.3161, 9000, [STORE])["flags"]
+    assert locate(25.0, -100.0, 5, []) == {"distance_m": None, "store": None, "flags": []}

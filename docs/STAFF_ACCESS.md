@@ -38,3 +38,15 @@ with the login screen is live, and after an admin and a manager account work. To
 | Shopify and WhatsApp webhooks, cron | unchanged (their own signatures and `CRON_SECRET`) |
 
 With it on, changes made on the board record the username (`board.updated_by`, `board.history[].by`).
+
+## Stores and check-in
+
+Add each store once (SQL editor). `radius_m` is how far from the point still counts as being there.
+
+```sql
+insert into stores (name, lat, lng, radius_m) values ('Sucursal Centro', 25.6866, -100.3161, 150);
+```
+
+Check-ins are never refused. They are flagged `outside_store`, `no_location` (denied or unavailable)
+or `low_accuracy`. Without stores, positions are saved with no distance. Phone location can be faked:
+treat it as evidence, not proof. The attendance API always requires a login.

@@ -2485,6 +2485,10 @@ from .auth.router import router as _auth_router  # noqa: E402
 
 app.include_router(_auth_router)
 
+from .attendance.router import router as _attendance_router  # noqa: E402
+
+app.include_router(_attendance_router)
+
 from .auth.deps import guard as _guard  # noqa: E402
 
 from .promo.router import public_router as _promo_public_router  # noqa: E402
