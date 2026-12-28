@@ -31,10 +31,12 @@ def _top(counter: dict, limit: int = 8) -> list[dict]:
 def sales(orders: list[dict], start: date, end: date) -> dict:
     live = [o for o in orders if not o["cancelled"]]
     by_day = {(start + timedelta(days=i)).isoformat(): 0.0 for i in range((end - start).days + 1)}
+    orders_by_day: Counter = Counter()
     occasion: dict[str, float] = defaultdict(float)
     zones: Counter = Counter()
     products: Counter = Counter()
     for o in live:
+        orders_by_day[o["day"]] += 1
         zones[o["zone"] or NO_LABEL] += 1
         for p in o["products"] or []:
             products[p["title"]] += p["quantity"]
@@ -42,7 +44,7 @@ def sales(orders: list[dict], start: date, end: date) -> dict:
             occasion[o["occasion"] or NO_LABEL] += float(o["total"])
             if o["day"] in by_day:
                 by_day[o["day"]] += float(o["total"])
-    return {"by_day": [{"day": d, "revenue": round(v, 2)} for d, v in by_day.items()], "by_occasion": _top(occasion),
+    return {"by_day": [{"day": d, "revenue": round(v, 2), "orders": orders_by_day[d]} for d, v in by_day.items()], "by_occasion": _top(occasion),
             "zones": _top(zones), "products": _top(products),
             "customers": {"new": sum(not o["is_returning"] for o in live), "returning": sum(o["is_returning"] for o in live)}}
 

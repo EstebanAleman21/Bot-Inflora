@@ -116,6 +116,8 @@ def test_dashboard_filters_compares_and_survives_a_broken_section(db, monkeypatc
         monkeypatch.setattr(router, name, AsyncMock(side_effect=RuntimeError("down")))
     body = client.get("/dashboard?from=2026-12-15&to=2026-12-28&occasion=Cumpleanos", headers=boss).json()
     assert body["totals"]["revenue"] == 500 and body["previous"]["revenue"] == 500
+    day = next(d for d in body["by_day"] if d["day"] == "2026-12-20")
+    assert (day["revenue"], day["orders"]) == (500, 1)
     assert body["options"]["occasions"] == ["Cumpleanos", "Sin etiqueta"]
     assert body["errors"] == ["audience", "operation", "team"] and body["promo"]["sent"] == 0
     # not enough history: no comparison rather than a misleading one
