@@ -28,11 +28,13 @@ import hmac
 import json
 import logging
 import os
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .auth.deps import User, guard
 
@@ -63,6 +65,10 @@ _BACKFILL_LOCK = "board:backfill:lock"
 _BACKFILL_LOCK_TTL = 1800           # 30 min
 _LIST_CACHE = "board:orders:list"   # serialised list; invalidated on any write
 _LIST_CACHE_TTL = 120               # seconds — no frontend polling, 2 min is plenty
+_CHANGED_ZSET = "board:orders:changed"  # score = last save (unix s), member = GID; feeds /board/changes
+_SETTINGS_KEY = "board:settings"        # JSON: board-wide switches (San Valentín mode)
+_LOCK_PREFIX = "board:lock:"            # + GID  →  held while one order is read and rewritten
+_MGET_CHUNK = 200                       # keys per MGET, to stay under the Redis REST request limit
 
 # ---------------------------------------------------------------------------
 # Redis + Shopify clients now live in api/common/ (shared with the promo bot).
@@ -92,6 +98,7 @@ class ItemState(BaseModel):
     """Per-product progress inside a multi-item order (keyed by line item id)."""
     status: BoardStatus
     line_pos: Optional[float] = None   # position of THIS item in the Fila
+    made: Optional[int] = None         # units already made while status is nuevo/preparando (San Valentín mode)
 
 
 class ItemPatch(BaseModel):
@@ -354,7 +361,36 @@ async def _save_order(order: Order) -> None:
     redis = _get_redis()
     await redis.set(_order_key(order.id), json.dumps(order.model_dump()))
     await redis.zadd(_ORDERS_ZSET, {order.id: _delivery_ts(order)})
+    await redis.zadd(_CHANGED_ZSET, {order.id: time.time()})
     await redis.delete(_LIST_CACHE)  # invalidate list cache
+
+
+@asynccontextmanager
+async def _order_lock(gid: str):
+    """One writer per order at a time, so two screens tapping together cannot overwrite each other."""
+    redis = _get_redis()
+    key = f"{_LOCK_PREFIX}{gid}"
+    for _ in range(60):
+        if await redis.set(key, "1", ex=10, nx=True):
+            break
+        await asyncio.sleep(0.05)
+    else:
+        raise HTTPException(status_code=503, detail="Order is busy, try again")
+    try:
+        yield
+    finally:
+        await redis.delete(key)
+
+
+async def _load_orders(gids: list) -> list[Order]:
+    redis = _get_redis()
+    orders: list[Order] = []
+    for i in range(0, len(gids), _MGET_CHUNK):
+        raws = await redis.mget(*[_order_key(str(g)) for g in gids[i:i + _MGET_CHUNK]])
+        for raw in raws:
+            if raw:
+                orders.append(Order(**(json.loads(raw) if isinstance(raw, (str, bytes)) else raw)))
+    return orders
 
 
 async def _load_order(gid: str) -> Order | None:
@@ -379,20 +415,15 @@ async def _list_orders(window_days: int = ORDERS_WINDOW_DAYS) -> list[Order]:
     if not gids:
         return []
 
-    # Batch fetch: 1 MGET instead of N individual GETs
-    keys = [_order_key(str(gid)) for gid in gids]
-    raws = await redis.mget(*keys)
-
-    orders: list[Order] = []
-    for raw in raws:
-        if not raw:
-            continue
-        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
-        orders.append(Order(**data))
+    # Batch fetch: a few MGETs instead of N individual GETs
+    orders = await _load_orders(gids)
 
     orders.sort(key=lambda o: o.created_at, reverse=True)
 
-    await redis.set(_LIST_CACHE, json.dumps([o.model_dump() for o in orders]), ex=_LIST_CACHE_TTL)
+    try:
+        await redis.set(_LIST_CACHE, json.dumps([o.model_dump() for o in orders]), ex=_LIST_CACHE_TTL)
+    except Exception as exc:   # a very large list may exceed the request limit; serving it still works
+        log.warning("orders list cache not saved: %s", exc)
     return orders
 
 
@@ -448,6 +479,11 @@ query FetchOrders($query: String!, $cursor: String) {
 
 
 async def _upsert_node(node: dict) -> None:
+    async with _order_lock(node["id"]):
+        await _upsert_locked(node)
+
+
+async def _upsert_locked(node: dict) -> None:
     """Map a Shopify GQL order node, keep board state + local overrides, mark cancelled, save."""
     existing = await _load_order(node["id"])
     order = _shopify_node_to_order(
@@ -468,7 +504,7 @@ async def _upsert_node(node: dict) -> None:
     await _save_order(order)
 
 
-async def _fetch_and_upsert(shopify_query: str, max_pages: int = 20) -> int:
+async def _fetch_and_upsert(shopify_query: str, max_pages: int = 100) -> int:
     """Page through Shopify orders matching `shopify_query` and upsert them. Returns the count."""
     cursor: str | None = None
     upserted = 0
@@ -630,6 +666,132 @@ async def list_orders(
     return await _list_orders()
 
 
+# -- San Valentín mode -------------------------------------------------------
+
+class BoardSettings(BaseModel):
+    valentine_mode: bool = False
+    updated_at: Optional[str] = None
+    updated_by: Optional[str] = None
+
+
+class SettingsOut(BoardSettings):
+    now: float   # server clock (unix s): the starting cursor for /board/changes
+
+
+class SettingsPatch(BaseModel):
+    valentine_mode: bool
+
+
+class ChangesOut(BaseModel):
+    cursor: float
+    valentine_mode: bool
+    orders: list[Order]
+
+
+class UnitRef(BaseModel):
+    order_id: str
+    line_item_id: str
+
+
+class ProductionIn(BaseModel):
+    delta: Literal[1, -1]
+    # Units to try, best first. The first one that still has room gets the change, so a screen
+    # with slightly old data never counts the same flower twice.
+    candidates: list[UnitRef] = Field(min_length=1, max_length=8)
+
+
+class ProductionOut(BaseModel):
+    order: Optional[Order] = None          # the order that changed; None = no candidate had room
+    line_item_id: Optional[str] = None
+    stale: list[Order] = []                # candidates that had already moved on
+
+
+async def _load_settings() -> BoardSettings:
+    raw = await _get_redis().get(_SETTINGS_KEY)
+    if not raw:
+        return BoardSettings()
+    return BoardSettings(**(json.loads(raw) if isinstance(raw, (str, bytes)) else raw))
+
+
+def _units_made(order: Order, li: LineItem) -> int:
+    state = order.board.items.get(li.id)
+    status = state.status if state else order.board.status
+    if status in ("listo", "en_camino", "entregado"):
+        return li.quantity
+    return min((state.made or 0) if state else 0, li.quantity)
+
+
+def _add_unit(order: Order, line_item_id: str, delta: int, actor: str | None) -> bool:
+    """Count one unit made (+1) or take it back (-1). False if this line has no room for it."""
+    li = next((x for x in order.line_items if x.id == line_item_id), None)
+    if li is None or order.board.dismissed or order.board.status == "cancelado":
+        return False
+    items = dict(order.board.items)
+    for other in order.line_items:
+        items.setdefault(other.id, ItemState(status=order.board.status))
+    cur = items[li.id]
+    made = _units_made(order, li) + delta
+    # Units already on the road or delivered can no longer be taken back.
+    if cur.status in ("en_camino", "entregado", "cancelado") or not 0 <= made <= li.quantity:
+        return False
+
+    status = "listo" if made == li.quantity else "preparando" if made else "nuevo"
+    items[li.id] = ItemState(status=status, line_pos=cur.line_pos,
+                             made=made if status == "preparando" else None)
+    statuses = {items[x.id].status for x in order.line_items}
+    new_status = next((x for x in _STATUS_FLOW if x in statuses), order.board.status)
+
+    now = datetime.now(timezone.utc).isoformat()
+    history = list(order.board.history)
+    if new_status != order.board.status:
+        history.append(HistoryEntry(status=new_status, at=now, by=actor))
+    order.board = order.board.model_copy(update={
+        "status": new_status, "items": items, "history": history,
+        "updated_at": now, "updated_by": actor,
+    })
+    return True
+
+
+@router.get("/board/settings", response_model=SettingsOut)
+async def get_settings(user: User | None = Depends(_orders_access)) -> SettingsOut:
+    return SettingsOut(**(await _load_settings()).model_dump(), now=time.time())
+
+
+@router.put("/board/settings", response_model=SettingsOut)
+async def put_settings(body: SettingsPatch, user: User | None = Depends(_orders_access)) -> SettingsOut:
+    settings = BoardSettings(valentine_mode=body.valentine_mode,
+                             updated_at=datetime.now(timezone.utc).isoformat(),
+                             updated_by=user.username if user else None)
+    await _get_redis().set(_SETTINGS_KEY, json.dumps(settings.model_dump()))
+    return SettingsOut(**settings.model_dump(), now=time.time())
+
+
+@router.get("/board/changes", response_model=ChangesOut)
+async def board_changes(since: float, user: User | None = Depends(_orders_access)) -> ChangesOut:
+    """Orders saved since `since`. Cheap enough to poll while San Valentín mode is on."""
+    started = time.time()
+    # 5 s of overlap covers a save that was still in flight during the previous poll.
+    gids = await _get_redis().zrangebyscore(_CHANGED_ZSET, since - 5, "+inf")
+    return ChangesOut(cursor=started, valentine_mode=(await _load_settings()).valentine_mode,
+                      orders=await _load_orders(gids) if gids else [])
+
+
+@router.post("/board/production", response_model=ProductionOut)
+async def post_production(body: ProductionIn, user: User | None = Depends(_orders_access)) -> ProductionOut:
+    actor = user.username if user else None
+    stale: list[Order] = []
+    for ref in body.candidates:
+        async with _order_lock(ref.order_id):
+            order = await _load_order(ref.order_id)
+            if order is None:
+                continue
+            if _add_unit(order, ref.line_item_id, body.delta, actor):
+                await _save_order(order)
+                return ProductionOut(order=order, line_item_id=ref.line_item_id, stale=stale)
+            stale.append(order)
+    return ProductionOut(stale=stale)
+
+
 @router.patch("/orders/{order_id:path}", response_model=Order)
 async def patch_order(
     order_id: str,
@@ -649,6 +811,11 @@ async def patch_order(
     if patch.board and patch.board.status and patch.board.status not in VALID_STATUSES:
         raise HTTPException(status_code=422, detail=f"Invalid status: {patch.board.status!r}")
 
+    async with _order_lock(order_id):
+        return await _apply_patch(order_id, patch, user)
+
+
+async def _apply_patch(order_id: str, patch: OrderPatch, user: User | None) -> Order:
     order = await _load_order(order_id)
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -678,6 +845,8 @@ async def patch_order(
                         if ip.line_pos is not None
                         else cur.line_pos
                     ),
+                    # An explicit status change restarts the unit count.
+                    made=cur.made if (ip.status or cur.status) == cur.status else None,
                 )
             if not bp.status and order.board.status != "cancelado":
                 flow = [s_ for s_ in _STATUS_FLOW if any(i.status == s_ for i in items.values())]
@@ -685,7 +854,11 @@ async def patch_order(
                     new_status = flow[0]  # type: ignore[assignment]
         elif bp.status and items:
             # Order-level status change (edit modal): every item follows it.
-            items = {k: ItemState(status=bp.status, line_pos=v.line_pos) for k, v in items.items()}
+            items = {
+                k: ItemState(status=bp.status, line_pos=v.line_pos,
+                             made=v.made if bp.status == v.status else None)
+                for k, v in items.items()
+            }
 
         new_history = list(order.board.history)
         if new_status != order.board.status:
@@ -811,7 +984,13 @@ async def shopify_order_webhook(request: Request) -> Response:
     await _enrich_line_images(node)
     gid = node["id"]
 
-    existing = await _load_order(gid)
+    async with _order_lock(gid):
+        await _save_webhook_order(node, topic)
+    return Response(status_code=200)
+
+
+async def _save_webhook_order(node: dict, topic: str) -> None:
+    existing = await _load_order(node["id"])
     existing_board: dict | None = existing.board.model_dump() if existing else None
 
     order = _shopify_node_to_order(node, existing_board=existing_board)
@@ -832,7 +1011,6 @@ async def shopify_order_webhook(request: Request) -> Response:
 
     await _save_order(order)
     log.info("Shopify webhook %s processed — order %s", topic, order.name)
-    return Response(status_code=200)
 
 
 @router.post("/orders/backfill")
