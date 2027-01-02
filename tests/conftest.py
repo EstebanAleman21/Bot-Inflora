@@ -44,3 +44,15 @@ def fake_supabase(monkeypatch):
     deps.clear_cache()
     yield fake
     deps.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _no_order_lock(request, monkeypatch):
+    """Tests that stub order load/save have no Redis to lock in. Those with a `redis` fixture keep the real lock."""
+    if "redis" in request.fixturenames:
+        return
+    from contextlib import nullcontext
+
+    from api import orders
+
+    monkeypatch.setattr(orders, "_order_lock", lambda gid: nullcontext())

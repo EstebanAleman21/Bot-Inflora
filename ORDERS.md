@@ -241,3 +241,18 @@ interface Order {
 | `board:orders` | sorted set | Score = `created_at` Unix timestamp, member = GID |
 | `board:backfill:lock` | string | TTL 1800 s — prevents repeated cold-start backfills |
 | `shopify:token` | string | Shared Shopify access token cache (also used by chatbot) |
+
+---
+
+## San Valentín mode
+
+A board-wide switch (set from the web app's Ajustes) that counts the work per product.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET / PUT | `/board/settings` | `{ valentine_mode }` | `{ valentine_mode, updated_at, updated_by, now }` |
+| GET | `/board/changes?since=<unix s>` | – | `{ cursor, valentine_mode, orders }` |
+| POST | `/board/production` | `{ delta: 1 \| -1, candidates: [{ order_id, line_item_id }] }` | `{ order, line_item_id, stale }` |
+
+Units made are kept per line item in `board.items[id].made`; a line with all its units is `listo`.
+Every order write takes a short per-order Redis lock. Each open screen polls `/board/changes` every 8 s while the mode is on.
